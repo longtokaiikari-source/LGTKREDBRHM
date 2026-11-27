@@ -8,14 +8,14 @@ local HawkLib, HawkWindow = nil, nil
 getgenv().Toggles, getgenv().Options = Toggles, Options
 
 do
-    local HawkSourceUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/ca7b5839a7546767e7bde14c1a79e819d29f2a7f/Source.luau'
+    local HawkSourceUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/1cea142cd0a018534a3556e626e7d89cb5c89ad8/Source.luau'
     local previousWindow = getgenv().HawkMenuWindow
     if previousWindow and not previousWindow._destroyed then
         pcall(function() previousWindow:Destroy() end)
     end
     HawkLib = assert(loadstring(game:HttpGet(HawkSourceUrl), 'HawkTokaiLib.luau'))()
     -- The ESP module takes the library and returns its ESP table. It is built onto the window in the Visuals block.
-    local HawkEspUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/ca7b5839a7546767e7bde14c1a79e819d29f2a7f/ESP.luau'
+    local HawkEspUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/1cea142cd0a018534a3556e626e7d89cb5c89ad8/ESP.luau'
     Library.ESP = assert(loadstring(game:HttpGet(HawkEspUrl), 'HawkESP.luau'))()(HawkLib)
 
     local UserInputService = game:GetService('UserInputService')
@@ -559,7 +559,6 @@ end
 HawkWindow = HawkLib:CreateWindow({
     Name = 'Tokaihub | BRM5 Gen2 v1.4.4b Mobile',
     Size = UDim2.fromOffset(568, 660),
-    Home = false,
 })
 local Window = Library:Wrap(HawkWindow)
 HawkWindow:SetWatermark({ Text = 'Tokaihub', FPS = true, Ping = true })
@@ -878,7 +877,7 @@ function Combat.Predict(actor,part,settings,camera)
 end
 function Combat.FindTarget(settings,camera,mouse,sticky)
     Combat.Sync()
-    camera=camera or workspace.CurrentCamera;mouse=mouse or aim_getMouseLocation()
+    camera=camera or workspace.CurrentCamera;mouse=mouse or Combat.FovCenter(camera)
     local origin=Combat.Origin(camera)
     local camCF=camera.CFrame
     local camPos,camLook=camCF.Position,camCF.LookVector
@@ -1074,20 +1073,40 @@ function Combat.HasAmmo(weapon)
     if type(meta)=="table" and meta.Chamber then count=count+1 end
     return count>0
 end
+-- Each shot path is tried in order. A path that errors is logged once, then the next path runs.
+Combat.shotWarned={}
+function Combat.WarnShot(message)
+    if Combat.shotWarned[message] then return end
+    Combat.shotWarned[message]=true
+    warn('[Shot] '..message)
+end
+-- Presses and releases the trigger through the game's own input handler, so its rate gate and ammo path
+-- run as they do for a real click. Discharge is the fallback; a mouse click is the last resort.
 function Combat.Discharge(weapon)
-    if type(weapon.Discharge)=="function" then
-        return (pcall(weapon.Discharge,weapon))
+    -- The game's cooldown can sit past our RPM pacing. The pacing already holds the rate, so clear it.
+    if type(weapon._next)=="number" and weapon._next>os.clock() then weapon._next=0 end
+    if type(weapon._discharge)=="function" then
+        local ok,err=pcall(weapon._discharge,weapon,true)
+        task.delay(.05,function() pcall(weapon._discharge,weapon,false) end)
+        if ok then return true end
+        Combat.WarnShot('_discharge: '..tostring(err))
     end
-    Combat.Fire()
+    if type(weapon.Discharge)=="function" then
+        local ok,ret=pcall(weapon.Discharge,weapon)
+        if ok and ret~=false then return true end
+        Combat.WarnShot('Discharge: '..(ok and 'refused' or tostring(ret)))
+    end
+    if not (HawkWindow and HawkWindow.Open) then Combat.Fire() end
     return true
 end
--- Triggerbot shot: direct discharge when a firearm is equipped (works without a mouse), mouse click otherwise.
+-- Triggerbot shot: direct discharge when a firearm is equipped (works without a mouse); a mouse click
+-- otherwise, and never while the menu is open.
 function Combat.Shoot()
     local weapon=Combat.Weapon()
     if weapon and weapon._firearm then
         if weapon._reloading or not Combat.HasAmmo(weapon) then return end
         Combat.Discharge(weapon)
-    else
+    elseif not (HawkWindow and HawkWindow.Open) then
         Combat.Fire()
     end
 end
@@ -1153,46 +1172,32 @@ function Combat.RageStep(now)
         end
     end
 end
--- Hitbox expander: enlarges enemy heads on a 4 Hz tick and restores them when off or out of scope.
-Combat.HitboxExp={Enabled=false,Size=4,Transparency=.55,nextAt=0,orig=setmetatable({},{__mode="k"})}
-function Combat.HitboxExp.Apply(now)
-    local hx=Combat.HitboxExp
-    if now<hx.nextAt then return end
-    hx.nextAt=now+.25
-    Combat.Sync()
-    local keep={}
-    if hx.Enabled then
-        local want=Vector3.new(hx.Size,hx.Size,hx.Size)
-        for _,a in ipairs(Combat.actors or {}) do
-            local kind=Combat.Kind(a)
-            local head=a.Parts and a.Parts.Head
-            if kind and Rage.Targets[kind] and typeof(head)=="Instance" and head:IsA("BasePart") and head.Parent
-                and Combat.IsAlive(a) and not (kind=="Players" and Combat.IsTeammate(a)) then
-                local p=head.Position
-                -- Parked rigs sit near the origin, and far-off heads are not this actor's.
-                if p.Magnitude>=10 and (p-a.Position).Magnitude<=400 then
-                    if not hx.orig[head] then hx.orig[head]={size=head.Size,trans=head.Transparency,cc=head.CanCollide} end
-                    if head.Size~=want or head.Transparency~=hx.Transparency then
-                        head.Size=want;head.Transparency=hx.Transparency;head.CanCollide=false
-                    end
-                    keep[head]=true
-                end
-            end
-        end
-    end
-    for head,o in pairs(hx.orig) do
-        if not keep[head] then
-            if head.Parent then head.Size=o.size;head.Transparency=o.trans;head.CanCollide=o.cc end
-            hx.orig[head]=nil
-        end
-    end
+-- One centre for every screen-space check: the screen centre ("Crosshair") or the cursor ("Mouse Cursor").
+function Combat.FovCenter(camera)
+    if Silent.SelectionRef=="Mouse Cursor" then return aim_getMouseLocation() end
+    local cam=camera or workspace.CurrentCamera
+    if cam then return cam.ViewportSize*.5 end
+    return aim_getMouseLocation()
+end
+-- Silent FOV radius in pixels, kept inside the viewport height.
+function Combat.FovRadius()
+    local cam=workspace.CurrentCamera
+    local limit=cam and cam.ViewportSize.Y or 1080
+    return math.clamp(tonumber(Silent.FOV) or 120,2,limit)
+end
+-- True when a world point projects inside the silent FOV circle, around the same centre the scan uses.
+function Combat.InFOV(point,radius)
+    local cam=workspace.CurrentCamera
+    if not cam or typeof(point)~="Vector3" then return false end
+    local sp,on=cam:WorldToViewportPoint(point)
+    if not on or sp.Z<=0 then return false end
+    return (Vector2.new(sp.X,sp.Y)-Combat.FovCenter(cam)).Magnitude<=(radius or Combat.FovRadius())
 end
 local keyStates={silent={},trigger={}}
 function Combat.Frame(dt)
     if not Combat.active then return end
     AimCamera=workspace.CurrentCamera
     if not AimCamera then return end
-    Combat.HitboxExp.Apply(os.clock())
     if (Silent.Enabled or Rage.Enabled) and not Combat.installed and (not Combat.retryAt or os.clock()>=Combat.retryAt) then
         Combat.retryAt=os.clock()+2
         Combat.Install()
@@ -1203,16 +1208,13 @@ function Combat.Frame(dt)
     local triggerActive=Combat.KeyActive(TriggerKeyPicker,keyStates.trigger)
     if Combat.RageActive() then
         Combat.target=nil;Combat.sticky=nil;Combat.triggerActor=nil
-        if not blocked and Combat.installed then Combat.RageStep(os.clock()) end
+        if not Library:IsTyping() and Combat.installed then Combat.RageStep(os.clock()) end
         return
     end
     if not blocked and Silent.Enabled and Combat.silentActive then
         local lockMode = Silent.LockMode or "Sticky"
         -- Mouse or Crosshair reference point for distance calc
-        local refPoint = aim_getMouseLocation()
-        if Silent.SelectionRef == "Mouse Cursor" then
-            refPoint = aim_getMouseLocation()
-        end
+        local refPoint = Combat.FovCenter(AimCamera)
         -- Target refresh rate throttle
         Combat.nextTargetScan = Combat.nextTargetScan or 0
         local now = os.clock()
@@ -1283,7 +1285,7 @@ function Combat.Frame(dt)
         else
             -- Manual: keep sticky locked even when silentActive key not held
             if Combat.sticky and Combat.IsAlive(Combat.sticky) then
-                Combat.target = Combat.FindTarget(Silent, AimCamera, aim_getMouseLocation(), Combat.sticky)
+                Combat.target = Combat.FindTarget(Silent, AimCamera, Combat.FovCenter(AimCamera), Combat.sticky)
             else
                 Combat.target=nil
             end
@@ -1292,8 +1294,8 @@ function Combat.Frame(dt)
     -- Triggerbot HoldOnly gate
     local rmb = true -- mobile: no RMB, so Trigger HoldOnly counts as held
     local triggerGated = not Silent.TriggerHoldOnly or rmb
-    if not blocked and TriggerBotSettings.Enabled and triggerActive and triggerGated then
-        local actor=Combat.TriggerTarget(TriggerBotSettings,AimCamera,aim_getMouseLocation())
+    if not Library:IsTyping() and TriggerBotSettings.Enabled and triggerActive and triggerGated then
+        local actor=Combat.TriggerTarget(TriggerBotSettings,AimCamera,Combat.FovCenter(AimCamera))
         Combat.TriggerStep(actor,os.clock(),Combat.Shoot)
     else Combat.triggerActor=nil;Combat.targetSince=0 end
 end
@@ -1305,8 +1307,6 @@ function Combat.Destroy()
     for _,d in ipairs(Combat.drawings) do d:Remove() end
     if Combat.gradientGui then Combat.gradientGui:Destroy();Combat.gradientGui=nil end
     if Combat.mouseHeld then Combat.mouseHeld=false;if mouse1release then mouse1release() end end
-    for head,o in pairs(Combat.HitboxExp.orig) do if head.Parent then head.Size=o.size;head.Transparency=o.trans;head.CanCollide=o.cc end end
-    Combat.HitboxExp.orig={}
 end
 getgenv().LinoriaCombat=Combat
 
@@ -1493,6 +1493,7 @@ function Combat.Install()
             and math.random(1,100)<=(settings.HitChance or 100) then
             if rageActive then selected=Combat.rageSel else selected=Combat.FindTarget(settings,nil,nil,Combat.sticky) end
         end
+        if selected and not rageActive and settings.FOVEnabled and not Combat.InFOV(selected.position,settings.FOV) then selected=nil end
         contexts[thread]=selected and {weapon=weapon,target=selected,settings=settings} or nil
         local result=table.pack(pcall(originalDischarge,weapon,...))
         contexts[thread]=oldContext
@@ -1523,59 +1524,63 @@ end
 
 local GRAD_FOV_SEGMENTS = 48
 local function makeGradientRing()
-    local segments = {}
+    local ring = { segments = {}, layers = {}, phase = 0 }
     if Drawing then
         for i = 1, GRAD_FOV_SEGMENTS do
             local ln = Drawing.new("Line")
-            table.insert(Combat.drawings,ln)
+            table.insert(Combat.drawings, ln)
             ln.Thickness = 2
             ln.Transparency = 1
+            ln.ZIndex = 2
             ln.Visible = false
-            segments[i] = ln
+            ring.segments[i] = ln
+        end
+        -- Fill: concentric discs from colour A (centre) to colour B (edge). Drawing has no gradient
+        -- fill, so the discs stack into a radial fade. No ScreenGui is involved.
+        for i = 1, 6 do
+            local disc = Drawing.new("Circle")
+            table.insert(Combat.drawings, disc)
+            disc.Filled = true
+            disc.NumSides = 64
+            disc.Thickness = 1
+            disc.ZIndex = 1
+            disc.Visible = false
+            ring.layers[i] = disc
         end
     end
-    local ring = { segments = segments }
 
     function ring:hide()
         for _, ln in ipairs(self.segments) do ln.Visible = false end
+        for _, disc in ipairs(self.layers) do disc.Visible = false end
     end
 
-    -- A single UIGradient avoids seams between translucent Drawing polygons.
-    local gui=Instance.new("ScreenGui")
-    gui.Name="LinoriaFOVGradient";gui.IgnoreGuiInset=true;gui.ResetOnSpawn=false
-    gui.DisplayOrder=0;gui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
-    gui.Parent=(gethui and gethui()) or game:GetService("CoreGui")
-    Combat.gradientGui=gui
-    local fill=Instance.new("Frame")
-    fill.Name="Fill";fill.AnchorPoint=Vector2.new(.5,.5)
-    fill.BackgroundColor3=Color3.new(1,1,1);fill.BorderSizePixel=0
-    fill.Visible=false;fill.Active=false;fill.Parent=gui
-    local corner=Instance.new("UICorner");corner.CornerRadius=UDim.new(1,0);corner.Parent=fill
-    local gradient=Instance.new("UIGradient");gradient.Parent=fill
-    local hideOutline=ring.hide
-    function ring:hide()
-        hideOutline(self);fill.Visible=false
-    end
-    ring.phase=0
-    function ring:draw(center,radius,colorA,colorB,filled,alpha,dt)
+    function ring:draw(center, radius, colorA, colorB, filled, alpha, dt)
         if Silent.GradientSpin then
-            self.phase=(self.phase+(dt or 0)*Silent.GradientSpinSpeed*math.pi*2)%(math.pi*2)
-        else self.phase=0 end
-        local n=#self.segments
-        for i,ln in ipairs(self.segments) do
-            local a0=(i-1)/n*math.pi*2
-            local a1=i/n*math.pi*2
-            ln.From=center+Vector2.new(math.cos(a0),math.sin(a0))*radius
-            ln.To=center+Vector2.new(math.cos(a1),math.sin(a1))*radius
-            ln.Color=colorA:Lerp(colorB,(math.sin((a0+a1)*.5-self.phase)+1)*.5)
-            ln.Transparency=1;ln.Visible=true;ln.ZIndex=1
+            self.phase = (self.phase + (dt or 0) * Silent.GradientSpinSpeed * math.pi * 2) % (math.pi * 2)
+        else
+            self.phase = 0
         end
-        fill.Visible=filled and alpha>0
-        fill.Position=UDim2.fromOffset(center.X,center.Y)
-        fill.Size=UDim2.fromOffset(radius*2,radius*2)
-        fill.BackgroundTransparency=1-math.clamp(alpha,0,1)
-        gradient.Color=ColorSequence.new(colorA,colorB)
-        gradient.Rotation=90+math.deg(self.phase)
+        local n = #self.segments
+        for i, ln in ipairs(self.segments) do
+            local a0 = (i - 1) / n * math.pi * 2
+            local a1 = i / n * math.pi * 2
+            ln.From = center + Vector2.new(math.cos(a0), math.sin(a0)) * radius
+            ln.To = center + Vector2.new(math.cos(a1), math.sin(a1)) * radius
+            ln.Color = colorA:Lerp(colorB, (math.sin((a0 + a1) * .5 - self.phase) + 1) * .5)
+            ln.Visible = true
+        end
+        local k = #self.layers
+        local show = filled == true and (alpha or 0) > 0
+        for i, disc in ipairs(self.layers) do
+            disc.Visible = show
+            if show then
+                local t = i / k
+                disc.Position = center
+                disc.Radius = radius * t
+                disc.Color = colorA:Lerp(colorB, t)
+                disc.Transparency = math.clamp(alpha / k, 0, 1)
+            end
+        end
     end
 
     return ring
@@ -1606,24 +1611,24 @@ end
 local SilentGradRing = makeGradientRing()
 table.insert(Combat.connections, AimRunService.RenderStepped:Connect(function(dt)
     local show = Silent.Enabled and Silent.FOVEnabled and Silent.ShowFOV
-    local mouse = aim_getMouseLocation()
+    local center = Combat.FovCenter(workspace.CurrentCamera)
+    local radius = Combat.FovRadius()
     if SilentFOVFill then
-        SilentFOVFill.Visible = show and Silent.FillFOV and not Silent.GradientFOV
-        SilentFOVFill.Position = mouse
-        SilentFOVFill.Radius = Silent.FOV
+        SilentFOVFill.Visible = (show and Silent.FillFOV and not Silent.GradientFOV) and true or false
+        SilentFOVFill.Position = center
+        SilentFOVFill.Radius = radius
         SilentFOVFill.Color = Silent.FOVFillColor
         SilentFOVFill.Transparency = Silent.FOVFillTransparency
     end
     if show and Silent.GradientFOV then
         if SilentFOVCircle then SilentFOVCircle.Visible = false end
-        SilentGradRing:draw(mouse, Silent.FOV, Silent.GradientColorA,
-            Silent.GradientColorB, Silent.FillFOV, Silent.FOVFillTransparency, dt)
+        SilentGradRing:draw(center, radius, Silent.GradientColorA, Silent.GradientColorB, Silent.FillFOV, Silent.FOVFillTransparency, dt)
     else
         SilentGradRing:hide()
         if SilentFOVCircle then
-            SilentFOVCircle.Visible = show
-            SilentFOVCircle.Position = mouse
-            SilentFOVCircle.Radius = Silent.FOV
+            SilentFOVCircle.Visible = show and true or false
+            SilentFOVCircle.Position = center
+            SilentFOVCircle.Radius = radius
             SilentFOVCircle.Color = Silent.FOVColor
         end
     end
@@ -1838,9 +1843,6 @@ addToggle(RageGroup, 'rage_lockdead', 'Lock Until Dead', Rage, 'LockUntilDead')
 addSlider(RageGroup, 'rage_burst', 'Burst Size', Rage, 'BurstSize', 1, 10, 0, ' shots')
 addSlider(RageGroup, 'rage_fov', 'FOV', Rage, 'FOV', 10, 360, 0, ' deg')
 addToggle(RageGroup, 'rage_showfov', 'Show FOV', Rage, 'ShowFOV')
-addToggle(RageGroup, 'rage_hitbox', 'Hitbox Expander', Combat.HitboxExp, 'Enabled')
-addSlider(RageGroup, 'rage_hitbox_size', 'Head Size', Combat.HitboxExp, 'Size', 2, 8, 1, ' studs')
-addSlider(RageGroup, 'rage_hitbox_trans', 'Head Transparency', Combat.HitboxExp, 'Transparency', 0, 1, 2, '')
 local RageChecks = RageChecksPage:AddLeftGroupbox('Checks')
 addToggle(RageChecks, 'rage_visiblecheck', 'Wallcheck', Rage, 'VisibleCheck')
 addToggle(RageChecks, 'rage_glasscheck', 'Glass Check', Rage, 'GlassCheck')
@@ -1972,7 +1974,7 @@ table.insert(Combat.connections,AimRunService.RenderStepped:Connect(function(dt)
         CrosshairDot.Visible=false;CrosshairDotOutline.Visible=false
         return
     end
-    local center=aim_getMouseLocation()
+    local center=Combat.FovCenter(camera)
     local selected
     if Crosshair.FollowTarget then
         local tNow=os.clock()
@@ -2014,126 +2016,210 @@ table.insert(Combat.connections,AimRunService.RenderStepped:Connect(function(dt)
     CrosshairDotOutline.Color=Crosshair.OutlineColor
 end))
 local SharedPage = visualPage('Settings')
--- ── ESP: HawkTokaiLib's own ESP (Library.ESP) draws the players and the objects below.
--- Its pages set how everything is drawn. The Objects page only picks which NPCs, zombies, corpses and vehicles get one.
-Library.ESP:Build(Tabs.Visuals.Hawk, HawkWindow)
+-- ── ESP: HawkTokaiLib draws the players and the objects below, fed from the hub's actor list.
+-- Players start with a box, a health bar and names on. Each object kind has its own subtab with
+-- Enabled (and its colour), Box and Health. The Scanner subtab sets how often the world is scanned.
+do
+    local espSettings = Library.ESP.Settings
+    espSettings.Box2D = { Enabled = true, Color = Color3.fromRGB(255, 255, 255), Thickness = 1, Transparency = 0, Filled = false, Style = 'Full' }
+    espSettings.Health = { Enabled = true, Side = 'Left', Gradient = true }
+    Library.ESP.GlobalConfig.Billboards = true
+    -- Teammates are drawn too (in the ally colour) until the Players page hides them.
+    Library.ESP.Players.HideTeammates = false
+    Library.ESP:Build(Tabs.Visuals.Hawk, HawkWindow)
+    -- The lib's own player sync stays off: espWanted below feeds the players from the hub's actors.
+    Library.ESP.Players.Enabled = false
 
-local EspObjectsPage = Tabs.Visuals:AddSubTab('Objects')
-local EspObjectsGroup = EspObjectsPage:AddLeftGroupbox('Objects')
-EspObjectsGroup:AddToggle('esp_obj_npc', { Text = 'NPCs', Default = true })
-EspObjectsGroup:AddToggle('esp_obj_zombie', { Text = 'Zombies', Default = false })
-EspObjectsGroup:AddToggle('esp_obj_corpse', { Text = 'Corpses', Default = false })
-EspObjectsGroup:AddToggle('esp_obj_vehicle', { Text = 'Vehicles', Default = false })
-EspObjectsGroup:AddSlider('esp_obj_scan', { Text = 'Scan Interval', Min = 0.05, Max = 1, Default = 0.4, Rounding = 2, Suffix = ' s' })
-
-local espObjectOf = {}
-local espForceScan = false
-local espNextScan, espScanWarned = 0, false
-local espVehicleService, espVehicleAt = nil, 0
-
-local function espOn(flag)
-    local toggle = Toggles[flag]
-    return toggle ~= nil and toggle.Value == true
-end
-
-local function espVehicles()
-    if espVehicleService then return espVehicleService end
-    if os.clock() < espVehicleAt then return nil end
-    espVehicleAt = os.clock() + 3
-    for _, module in ipairs(getloadedmodules()) do
-        if module.Name == 'VehicleService' then
-            local ok, value = pcall(require, module)
-            if ok and type(value) == 'table' and type(value.Vehicles) == 'table' then
-                espVehicleService = value
-                break
-            end
-        end
+    local function deepCopy(value)
+        if type(value) ~= 'table' then return value end
+        local out = {}
+        for key, item in pairs(value) do out[key] = deepCopy(item) end
+        return out
     end
-    return espVehicleService
-end
 
--- Everything that should have an ESP object right now: model -> the name shown on it.
-local function espWanted()
-    local wanted = {}
-    Combat.Sync()
-    for _, actor in ipairs(Combat.actors or {}) do
-        local kind = Combat.Kind(actor)
-        local model = actor.Character
-        if kind ~= nil and kind ~= 'Players' and typeof(model) == 'Instance' and model.Parent then
-            if not Combat.IsAlive(actor) then
-                if espOn('esp_obj_corpse') then
-                    wanted[model] = 'Corpse: ' .. (actor.Zombie and 'Zombie' or 'NPC')
+    local kinds = {
+        { key = 'npc', title = 'NPCs', on = true, box = true, health = true, color = Color3.fromRGB(255, 170, 60) },
+        { key = 'zombie', title = 'Zombies', on = false, box = true, health = true, color = Color3.fromRGB(120, 255, 120) },
+        { key = 'corpse', title = 'Corpses', on = false, box = true, health = false, color = Color3.fromRGB(190, 190, 190) },
+        { key = 'vehicle', title = 'Vehicles', on = false, box = true, health = false, color = Color3.fromRGB(90, 170, 255) },
+    }
+
+    local espForceScan = false
+    local espNextScan, espScanWarned = 0, false
+    local espVehicleService, espVehicleAt = nil, 0
+    local espObjectOf, espNameOf = {}, {}
+
+    local function optionOn(flag)
+        local toggle = Toggles[flag]
+        return toggle ~= nil and toggle.Value == true
+    end
+
+    local function optionColor(flag)
+        local option = Options[flag]
+        return option and option.Value or Color3.new(1, 1, 1)
+    end
+
+    -- One subtab per object kind: Enabled (with its colour), Box and Health.
+    for _, spec in ipairs(kinds) do
+        local page = Tabs.Visuals:AddSubTab(spec.title)
+        local group = page:AddLeftGroupbox(spec.title)
+        local flag = 'esp_' .. spec.key
+        local enabled = group:AddToggle(flag .. '_on', { Text = 'Enabled', Default = spec.on })
+        enabled:AddColorPicker(flag .. '_color', { Default = spec.color, Title = 'Colour' })
+        enabled:OnChanged(function() espForceScan = true end)
+        group:AddToggle(flag .. '_box', { Text = 'Box', Default = spec.box }):OnChanged(function() espForceScan = true end)
+        group:AddToggle(flag .. '_hp', { Text = 'Health', Default = spec.health }):OnChanged(function() espForceScan = true end)
+    end
+
+    local scanPage = Tabs.Visuals:AddSubTab('Scanner')
+    local scanGroup = scanPage:AddLeftGroupbox('Scanner')
+    scanGroup:AddSlider('esp_obj_scan', { Text = 'Scan Interval', Min = 0.05, Max = 1, Default = 0.2, Rounding = 2, Suffix = ' s' })
+    scanGroup:AddButton('Rescan Now', function() espForceScan = true end)
+    scanGroup:AddButton('ESP Diagnostics', function()
+        local count = 0
+        for _ in pairs(espObjectOf) do count += 1 end
+        Library:Notify(string.format('Actors: %d | ESP objects: %d', #(Combat.actors or {}), count))
+    end)
+
+    local function espVehicles()
+        if espVehicleService then return espVehicleService end
+        if os.clock() < espVehicleAt then return nil end
+        espVehicleAt = os.clock() + 3
+        for _, module in ipairs(getloadedmodules()) do
+            if module.Name == 'VehicleService' then
+                local ok, value = pcall(require, module)
+                if ok and type(value) == 'table' and type(value.Vehicles) == 'table' then
+                    espVehicleService = value
+                    break
                 end
-            elseif kind == 'Zombies' then
-                if espOn('esp_obj_zombie') then
-                    wanted[model] = (model.Name:gsub('^AI_', ''):gsub('_+', ' '))
+            end
+        end
+        return espVehicleService
+    end
+
+    -- Everything that should have an ESP object right now: model -> { name, kind }.
+    local function espWanted()
+        local wanted = {}
+        local players = Library.ESP.Players
+        local hideAllies = players.HideTeammates == true
+        local showDead = Library.ESP.GlobalConfig.ShowDead == true
+        Combat.Sync()
+        for _, actor in ipairs(Combat.actors or {}) do
+            local kind = Combat.Kind(actor)
+            local model = actor.Character
+            if kind ~= nil and typeof(model) == 'Instance' and model.Parent then
+                local alive = Combat.IsAlive(actor)
+                if kind == 'Players' then
+                    local owner = actor.Owner
+                    local ally = Combat.IsTeammate(actor)
+                    if typeof(owner) == 'Instance' and owner:IsA('Player') and (alive or showDead) and not (hideAllies and ally) then
+                        local name = owner.DisplayName ~= '' and owner.DisplayName or owner.Name
+                        wanted[model] = { name = name, kind = 'player', alive = alive, ally = ally }
+                    end
+                elseif not alive then
+                    if optionOn('esp_corpse_on') then
+                        wanted[model] = { name = 'Corpse: ' .. (actor.Zombie and 'Zombie' or 'NPC'), kind = 'corpse' }
+                    end
+                elseif kind == 'Zombies' then
+                    if optionOn('esp_zombie_on') then
+                        wanted[model] = { name = (model.Name:gsub('^AI_', ''):gsub('_+', ' ')), kind = 'zombie' }
+                    end
+                elseif optionOn('esp_npc_on') then
+                    wanted[model] = { name = tostring(actor.DisplayName or model.Name), kind = 'npc' }
                 end
-            elseif espOn('esp_obj_npc') then
-                wanted[model] = tostring(actor.DisplayName or model.Name)
             end
         end
-    end
-    if espOn('esp_obj_vehicle') then
-        local service = espVehicles()
-        for _, vehicle in pairs(service and service.Vehicles or {}) do
-            local model = vehicle.Model
-            if typeof(model) == 'Instance' and model.Parent then
-                wanted[model] = tostring(vehicle._vehicleName or 'Vehicle')
+        if optionOn('esp_vehicle_on') then
+            local service = espVehicles()
+            for _, vehicle in pairs(service and service.Vehicles or {}) do
+                local model = vehicle.Model
+                if typeof(model) == 'Instance' and model.Parent then
+                    wanted[model] = { name = tostring(vehicle._vehicleName or 'Vehicle'), kind = 'vehicle' }
+                end
             end
         end
+        return wanted
     end
-    return wanted
+
+    -- Colour, Box and Health of an object follow its kind's page every scan.
+    local function espStyle(object, want)
+        local settings = object.CurrentSettings
+        if want.kind == 'player' then
+            -- Players keep the Players and Boxes page settings; only the colour follows alive and team.
+            local template = Library.ESP.Settings
+            local color = nil
+            if not want.alive then
+                color = Color3.fromRGB(120, 120, 120)
+            elseif want.ally then
+                color = Library.ESP.Players.AllyColor
+            end
+            settings.Color = color or template.Color or Color3.new(1, 1, 1)
+            if settings.Box2D then
+                settings.Box2D.Color = color or (template.Box2D and template.Box2D.Color) or Color3.new(1, 1, 1)
+            end
+            return
+        end
+        local flag = 'esp_' .. want.kind
+        local color = optionColor(flag .. '_color')
+        settings.Color = color
+        if settings.Box2D then
+            settings.Box2D.Enabled = optionOn(flag .. '_box')
+            settings.Box2D.Color = color
+        end
+        if settings.Health then
+            settings.Health.Enabled = optionOn(flag .. '_hp')
+        end
+    end
+
+    local function espSync()
+        -- A template import can switch the lib's player sync back on, so it is set off on every scan.
+        Library.ESP.Players.Enabled = false
+        local wanted = espWanted()
+        for model, object in pairs(espObjectOf) do
+            local want = wanted[model]
+            if object.Deleted or want == nil or want.name ~= espNameOf[model] then
+                if not object.Deleted then pcall(function() object:Destroy() end) end
+                espObjectOf[model] = nil
+                espNameOf[model] = nil
+            end
+        end
+        for model, want in pairs(wanted) do
+            local object = espObjectOf[model]
+            if object == nil then
+                -- A copy of the Players template, so the object uses the same box, health and text settings.
+                local ok, made = pcall(function()
+                    local settings = deepCopy(Library.ESP.Settings)
+                    settings.Model = model
+                    settings.Name = want.name
+                    return Library.ESP:Add(settings)
+                end)
+                if ok and made then
+                    object = made
+                    espObjectOf[model] = made
+                    espNameOf[model] = want.name
+                end
+            end
+            if object then espStyle(object, want) end
+        end
+    end
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            local now = os.clock()
+            if espForceScan or now >= espNextScan then
+                espForceScan = false
+                espNextScan = now + (Options.esp_obj_scan and Options.esp_obj_scan.Value or 0.2)
+                local ok, err = pcall(espSync)
+                if not ok and not espScanWarned then
+                    espScanWarned = true
+                    warn('[ESP objects] ' .. tostring(err))
+                end
+            end
+            task.wait(0.05)
+        end
+    end)
+    HawkWindow:OnUnload(function() Library.Unloaded = true end)
 end
-
--- Name each object was made with. A model whose label changes (a zombie that dies) is rebuilt.
-local espNameOf = {}
-local function espSync()
-    local wanted = espWanted()
-    for model, object in pairs(espObjectOf) do
-        if object.Deleted or wanted[model] == nil or wanted[model] ~= espNameOf[model] then
-            if not object.Deleted then
-                pcall(function() object:Destroy() end)
-            end
-            espObjectOf[model] = nil
-            espNameOf[model] = nil
-        end
-    end
-    for model, name in pairs(wanted) do
-        if espObjectOf[model] == nil then
-            local ok, object = pcall(function()
-                return Library.ESP:Add({ Model = model, Name = name })
-            end)
-            if ok and object then
-                espObjectOf[model] = object
-                espNameOf[model] = name
-            end
-        end
-    end
-end
-
-task.spawn(function()
-    while not Library.Unloaded do
-        local now = os.clock()
-        if espForceScan or now >= espNextScan then
-            espForceScan = false
-            espNextScan = now + (Options.esp_obj_scan and Options.esp_obj_scan.Value or 0.4)
-            local ok, err = pcall(espSync)
-            if not ok and not espScanWarned then
-                espScanWarned = true
-                warn('[ESP objects] ' .. tostring(err))
-            end
-        end
-        task.wait(0.05)
-    end
-end)
-HawkWindow:OnUnload(function() Library.Unloaded = true end)
-
-EspObjectsGroup:AddButton('Rescan Now', function() espForceScan = true end)
-EspObjectsGroup:AddButton('ESP Diagnostics', function()
-    local count = 0
-    for _ in pairs(espObjectOf) do count += 1 end
-    Library:Notify(string.format('Actors: %d | ESP objects: %d', #(Combat.actors or {}), count))
-end)
 local SharedLeft = SharedPage:AddSection({Title = "Settings", Side = "Left"})
 
 
@@ -4198,10 +4284,7 @@ function WM.Apply()
         WMLighting.FogEnd=1000000
     end
 end
-local wmNextApply=0
-table.insert(Combat.connections, AimRunService.RenderStepped:Connect(function()
-    local t=os.clock();if t<wmNextApply then return end;wmNextApply=t+.1;WM.Apply()
-end))
+table.insert(Combat.connections, AimRunService.RenderStepped:Connect(WM.Apply))
 
 -- ── World ─────────────────────────────────────────────────────
 local WMWorld = VisualsPage:AddSection({ Title = "World", Side = "Left" })
@@ -4475,6 +4558,20 @@ Library:OnUnload(function()
 end)
 
 
+do
+    -- Fonts: the Hawk built-in fonts. The default is the library font.
+    local FontGroup = Tabs['UI Settings']:AddLeftGroupbox('Fonts')
+    local fontNames = {}
+    for name in pairs(HawkLib.BuiltinFonts) do fontNames[#fontNames + 1] = name end
+    table.sort(fontNames)
+    FontGroup:AddDropdown('ui_font', { Text = 'UI Font', Values = fontNames, Default = HawkLib.DefaultFont }):OnChanged(function(name)
+        local ok, err = pcall(function() HawkLib:SetFont(name) end)
+        if not ok then
+            Library:Notify('Font could not be loaded: ' .. tostring(name))
+            warn('[Fonts] ' .. tostring(err))
+        end
+    end)
+end
 local MenuGroup = Tabs['UI Settings']:AddLeftGroupbox('Menu')
 MenuGroup:AddToggle('ui_keybinds_visible', { Text = 'Keybinds', Default = true }):OnChanged(function(v)
     HawkWindow:SetKeybindListVisible(v)
