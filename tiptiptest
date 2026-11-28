@@ -8,14 +8,14 @@ local HawkLib, HawkWindow = nil, nil
 getgenv().Toggles, getgenv().Options = Toggles, Options
 
 do
-    local HawkSourceUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/1cea142cd0a018534a3556e626e7d89cb5c89ad8/Source.luau'
+    local HawkSourceUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/main/Source.luau'
     local previousWindow = getgenv().HawkMenuWindow
     if previousWindow and not previousWindow._destroyed then
         pcall(function() previousWindow:Destroy() end)
     end
     HawkLib = assert(loadstring(game:HttpGet(HawkSourceUrl), 'HawkTokaiLib.luau'))()
     -- The ESP module takes the library and returns its ESP table. It is built onto the window in the Visuals block.
-    local HawkEspUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/1cea142cd0a018534a3556e626e7d89cb5c89ad8/ESP.luau'
+    local HawkEspUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/main/ESP.luau'
     Library.ESP = assert(loadstring(game:HttpGet(HawkEspUrl), 'HawkESP.luau'))()(HawkLib)
 
     local UserInputService = game:GetService('UserInputService')
@@ -691,30 +691,56 @@ function Combat.Circle()
     if Drawing and not Combat.IsTouch() then return Drawing.new("Circle") end
     return Combat.NewCircle()
 end
--- Every loaded module, then the game's own ModuleScripts for the names the hub needs. A module the game has not
--- loaded yet is required from the tree. The tree is searched every five seconds at most.
+-- Modules the hub needs. The game loads them, but a phone may not list them in getloadedmodules.
+local REQUIRED_MODULES={InputService=true,ActionInterface=true,InventoryService=true,ClientService=true,CharacterController=true,Enum=true}
+local WANTED_MODULES={InputService=true,ActionInterface=true,InventoryService=true,ClientService=true,CharacterController=true,Enum=true,VehicleService=true}
+-- Every loaded module, then the game's ModuleScripts for the names above. The loaded list is read once a second.
+-- The tree is searched every five seconds, and only while a required module is still missing.
 function Combat.AllModules()
+    local now=os.clock()
+    if Combat.modulesCache and now<(Combat.modulesAt or 0) then return Combat.modulesCache end
     local list={}
     local ok,loaded=pcall(getloadedmodules)
     if ok and type(loaded)=="table" then
         for _,m in ipairs(loaded) do list[#list+1]=m end
     end
-    local now=os.clock()
-    if now>=(Combat.treeAt or 0) then
+    local have={}
+    for _,m in ipairs(list) do
+        if REQUIRED_MODULES[m.Name] then have[m.Name]=true end
+    end
+    for name in pairs(Combat.treeHave or {}) do have[name]=true end
+    local missing=false
+    for name in pairs(REQUIRED_MODULES) do
+        if not have[name] then missing=true;break end
+    end
+    if missing and now>=(Combat.treeAt or 0) then
         Combat.treeAt=now+5
-        local names={InputService=true,ActionInterface=true,InventoryService=true,ClientService=true,VehicleService=true}
-        local found={}
-        local roots={game:GetService("ReplicatedStorage"),game:GetService("ReplicatedFirst")}
-        local scripts=AimLocalPlayer:FindFirstChild("PlayerScripts")
-        if scripts then roots[#roots+1]=scripts end
+        local roots={}
+        for _,serviceName in ipairs({"ReplicatedStorage","ReplicatedFirst","StarterPlayer","StarterGui"}) do
+            local okService,service=pcall(function() return game:GetService(serviceName) end)
+            if okService and service then roots[#roots+1]=service end
+        end
+        if AimLocalPlayer then
+            for _,childName in ipairs({"PlayerScripts","PlayerGui"}) do
+                local child=AimLocalPlayer:FindFirstChild(childName)
+                if child then roots[#roots+1]=child end
+            end
+        end
+        local found,treeHave={},{}
         for _,root in ipairs(roots) do
             for _,d in ipairs(root:GetDescendants()) do
-                if d:IsA("ModuleScript") and names[d.Name] then found[#found+1]=d end
+                if d:IsA("ModuleScript") and WANTED_MODULES[d.Name] then
+                    found[#found+1]=d
+                    treeHave[d.Name]=true
+                end
             end
         end
         Combat.treeModules=found
+        Combat.treeHave=treeHave
     end
     for _,m in ipairs(Combat.treeModules or {}) do list[#list+1]=m end
+    Combat.modulesCache=list
+    Combat.modulesAt=now+1
     return list
 end
 function Combat.Service()
@@ -1603,64 +1629,81 @@ end
 
 
 local GRAD_FOV_SEGMENTS = 48
+-- The gradient ring is Drawing lines on PC. On touch it is GUI frames, like the solid fill, because the Drawing lines
+-- do not show right on phones.
 local function makeGradientRing()
-    local ring = { segments = {}, layers = {}, phase = 0 }
-    if Drawing then
-        for i = 1, GRAD_FOV_SEGMENTS do
+    local segments = {}
+    local frames = Combat.IsTouch() or not Drawing
+    -- One ScreenGui for the ring and the fill. Its pixels are the screen's pixels, the same as the Drawing lines.
+    local gui=Instance.new("ScreenGui")
+    gui.Name="LinoriaFOVGradient";gui.IgnoreGuiInset=true;gui.ResetOnSpawn=false
+    gui.DisplayOrder=0;gui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+    gui.Parent=(gethui and gethui()) or game:GetService("CoreGui")
+    Combat.gradientGui=gui
+    for i = 1, GRAD_FOV_SEGMENTS do
+        if frames then
+            local seg=Instance.new("Frame")
+            seg.AnchorPoint=Vector2.new(0,.5);seg.BorderSizePixel=0
+            seg.BackgroundColor3=Color3.new(1,1,1);seg.BackgroundTransparency=0
+            seg.ZIndex=2;seg.Visible=false;seg.Parent=gui
+            segments[i]=seg
+        else
             local ln = Drawing.new("Line")
-            table.insert(Combat.drawings, ln)
+            table.insert(Combat.drawings,ln)
             ln.Thickness = 2
             ln.Transparency = 1
-            ln.ZIndex = 2
             ln.Visible = false
-            ring.segments[i] = ln
-        end
-        -- Fill: concentric discs from colour A (centre) to colour B (edge). Drawing has no gradient
-        -- fill, so the discs stack into a radial fade. No ScreenGui is involved.
-        for i = 1, 6 do
-            local disc = Drawing.new("Circle")
-            table.insert(Combat.drawings, disc)
-            disc.Filled = true
-            disc.NumSides = 64
-            disc.Thickness = 1
-            disc.ZIndex = 1
-            disc.Visible = false
-            ring.layers[i] = disc
+            segments[i] = ln
         end
     end
+    local ring = { segments = segments, frames = frames }
 
     function ring:hide()
         for _, ln in ipairs(self.segments) do ln.Visible = false end
-        for _, disc in ipairs(self.layers) do disc.Visible = false end
     end
 
-    function ring:draw(center, radius, colorA, colorB, filled, alpha, dt)
+    -- A single UIGradient avoids seams between translucent Drawing polygons.
+    local fill=Instance.new("Frame")
+    fill.Name="Fill";fill.AnchorPoint=Vector2.new(.5,.5)
+    fill.BackgroundColor3=Color3.new(1,1,1);fill.BorderSizePixel=0
+    fill.Visible=false;fill.Active=false;fill.Parent=gui
+    local corner=Instance.new("UICorner");corner.CornerRadius=UDim.new(1,0);corner.Parent=fill
+    local gradient=Instance.new("UIGradient");gradient.Parent=fill
+    local hideOutline=ring.hide
+    function ring:hide()
+        hideOutline(self);fill.Visible=false
+    end
+    ring.phase=0
+    function ring:draw(center,radius,colorA,colorB,filled,alpha,dt)
         if Silent.GradientSpin then
-            self.phase = (self.phase + (dt or 0) * Silent.GradientSpinSpeed * math.pi * 2) % (math.pi * 2)
-        else
-            self.phase = 0
-        end
-        local n = #self.segments
-        for i, ln in ipairs(self.segments) do
-            local a0 = (i - 1) / n * math.pi * 2
-            local a1 = i / n * math.pi * 2
-            ln.From = center + Vector2.new(math.cos(a0), math.sin(a0)) * radius
-            ln.To = center + Vector2.new(math.cos(a1), math.sin(a1)) * radius
-            ln.Color = colorA:Lerp(colorB, (math.sin((a0 + a1) * .5 - self.phase) + 1) * .5)
-            ln.Visible = true
-        end
-        local k = #self.layers
-        local show = filled == true and (alpha or 0) > 0
-        for i, disc in ipairs(self.layers) do
-            disc.Visible = show
-            if show then
-                local t = i / k
-                disc.Position = center
-                disc.Radius = radius * t
-                disc.Color = colorA:Lerp(colorB, t)
-                disc.Transparency = math.clamp(alpha / k, 0, 1)
+            self.phase=(self.phase+(dt or 0)*Silent.GradientSpinSpeed*math.pi*2)%(math.pi*2)
+        else self.phase=0 end
+        local n=#self.segments
+        for i,seg in ipairs(self.segments) do
+            local a0=(i-1)/n*math.pi*2
+            local a1=i/n*math.pi*2
+            local colour=colorA:Lerp(colorB,(math.sin((a0+a1)*.5-self.phase)+1)*.5)
+            local p0=center+Vector2.new(math.cos(a0),math.sin(a0))*radius
+            local p1=center+Vector2.new(math.cos(a1),math.sin(a1))*radius
+            if self.frames then
+                local d=p1-p0
+                seg.Position=UDim2.fromOffset(p0.X,p0.Y)
+                seg.Size=UDim2.fromOffset(d.Magnitude+1,2)
+                seg.Rotation=math.deg(math.atan2(d.Y,d.X))
+                seg.BackgroundColor3=colour
+            else
+                seg.From=p0;seg.To=p1
+                seg.Color=colour
+                seg.Transparency=1;seg.ZIndex=1
             end
+            seg.Visible=true
         end
+        fill.Visible=filled and alpha>0
+        fill.Position=UDim2.fromOffset(center.X,center.Y)
+        fill.Size=UDim2.fromOffset(radius*2,radius*2)
+        fill.BackgroundTransparency=1-math.clamp(alpha,0,1)
+        gradient.Color=ColorSequence.new(colorA,colorB)
+        gradient.Rotation=90+math.deg(self.phase)
     end
 
     return ring
@@ -2095,96 +2138,136 @@ table.insert(Combat.connections,AimRunService.RenderStepped:Connect(function(dt)
     CrosshairDotOutline.Position=center;CrosshairDotOutline.Radius=CrosshairDot.Radius+1
     CrosshairDotOutline.Color=Crosshair.OutlineColor
 end))
-local SharedPage = visualPage('Settings')
--- ── ESP: HawkTokaiLib draws the boxes and names below, fed from the hub's actor list.
--- The hub draws the health bars and damage numbers itself: the lib reads a humanoid, and these NPCs keep theirs full.
--- Each object kind has its own page with Enabled (and its colour), Box and Health. The Scanner page sets the scan rate.
+-- ── ESP: HawkTokaiLib draws all of it: boxes, health bars, damage numbers, tracers, arrows, skeletons and chams.
+-- The hub only picks the targets and writes each kind's page onto their objects. An NPC or a zombie gives its own health
+-- through ESP.Adapter.Health, because its humanoid keeps full health.
+-- Each kind has its own page. Every scan reads the pages and writes the values onto each object, and a change on a page
+-- asks for a scan at once. Names, distance and the health number are switches on the Settings page.
 do
-    local espSettings = Library.ESP.Settings
-    espSettings.Box2D = { Enabled = true, Color = Color3.fromRGB(255, 255, 255), Thickness = 1, Transparency = 0, Filled = false, Style = 'Full' }
-    espSettings.Health = { Enabled = true, Side = 'Left', Gradient = true }
-    Library.ESP.GlobalConfig.Billboards = true
-    -- Teammates are drawn too (in the ally colour) until the Player rules page hides them.
-    Library.ESP.Players.HideTeammates = false
+    local esp = Library.ESP
+    local G = esp.GlobalConfig
+    -- The lib's switches. Each object decides what it shows from its kind's page.
+    G.Billboards = true
+    G.Distance = true
+    G.Meters = true
+    G.DynamicText = true
+    G.Boxes2D = true
+    G.Tracers = true
+    G.Arrows = true
+    G.Skeleton = true
+    G.Highlighters = true
+    G.Health = true
+    G.HealthText = false
+    G.DamageText = true
+    G.HeadDots = false
+    G.ShowDead = false
+    -- The hub makes the player objects itself, so the lib's automatic players stay off.
+    esp.Players.Enabled = false
+    esp.Players.HideTeammates = false
 
-    -- The lib's own players page is named "Player rules" here, so "Players" is the one page that draws players.
-    local hawkTab = Tabs.Visuals.Hawk
-    local libTab = setmetatable({}, { __index = function(_, key)
-        local value = hawkTab[key]
-        if key == 'CreateSubTab' then
-            return function(_, options, ...)
-                if type(options) == 'table' and options.Name == 'Players' then
-                    local copy = {}
-                    for name, item in pairs(options) do copy[name] = item end
-                    copy.Name = 'Player rules'
-                    options = copy
-                end
-                return hawkTab:CreateSubTab(options, ...)
-            end
-        end
-        if type(value) == 'function' then
-            return function(_, ...) return value(hawkTab, ...) end
-        end
-        return value
-    end })
+    local Flags = HawkLib.Flags
+    local tab = Tabs.Visuals.Hawk
+    local espForce = false
+    local espNextScan, espScanWarned = 0, false
+    local espObjectOf, espNameOf = {}, {}
+    local espVehicleService, espVehicleAt = nil, 0
+    local cfgOf = {}
 
-    local function deepCopy(value)
-        if type(value) ~= 'table' then return value end
-        local out = {}
-        for key, item in pairs(value) do out[key] = deepCopy(item) end
-        return out
+    local function forceScan()
+        espForce = true
     end
 
-    -- Pages in order. Players use the enemy colour here; allies use the Ally colour on the lib's Colours page.
+    -- The value of a control by its flag. Nil while the control does not exist.
+    local function read(flag)
+        local element = Flags[flag]
+        if element == nil then return nil end
+        local ok, value = pcall(function() return element:Get() end)
+        if ok then return value end
+        return element.Value
+    end
+
+    -- Players, NPCs, zombies, corpses and vehicles. Corpses and vehicles have no health to show.
     local kinds = {
-        { key = 'player', title = 'Players', on = true, box = true, health = true, color = Color3.fromRGB(255, 255, 255) },
-        { key = 'npc', title = 'NPCs', on = true, box = true, health = true, color = Color3.fromRGB(255, 170, 60) },
-        { key = 'zombie', title = 'Zombies', on = false, box = true, health = true, color = Color3.fromRGB(120, 255, 120) },
-        { key = 'corpse', title = 'Corpses', on = false, box = true, health = false, color = Color3.fromRGB(190, 190, 190) },
-        { key = 'vehicle', title = 'Vehicles', on = false, box = true, health = false, color = Color3.fromRGB(90, 170, 255) },
+        { key = 'player', title = 'Players', color = Color3.fromRGB(255, 255, 255), on = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'npc', title = 'NPCs', color = Color3.fromRGB(255, 170, 60), on = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie', title = 'Zombies', color = Color3.fromRGB(120, 255, 120), on = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'corpse', title = 'Corpses', color = Color3.fromRGB(190, 190, 190), on = false, box = true, health = false, skeleton = false, tracer = false, arrow = false, chams = false },
+        { key = 'vehicle', title = 'Vehicles', color = Color3.fromRGB(90, 170, 255), on = false, box = true, health = false, skeleton = false, tracer = false, arrow = false, chams = false },
     }
 
-    local espForceScan = false
-    local espNextScan, espScanWarned = 0, false
-    local espVehicleService, espVehicleAt = nil, 0
-    local espObjectOf, espNameOf = {}, {}
-    -- Health overlay: bar frames by actor, the last health by actor, the damage numbers still rising, and the actors to draw.
-    local overlay = { bars = {}, states = setmetatable({}, { __mode = 'k' }), popups = {}, targets = {}, warned = false }
+    -- One page per kind: the main settings on the left, the tracer and arrow under them, the box and health on the right,
+    -- then the skeleton and the chams.
+    local function buildPage(spec)
+        local flag = 'esp_' .. spec.key
+        local sub = tab:CreateSubTab({ Name = spec.title })
 
-    local function optionOn(flag)
-        local toggle = Toggles[flag]
-        return toggle ~= nil and toggle.Value == true
-    end
+        local main = sub:CreateGroupbox({ Name = spec.title, Side = 'Left' })
+        main:CreateToggle({ Name = 'Enabled', CurrentValue = spec.on, Flag = flag .. '_on', Callback = forceScan })
+        main:CreateColorPicker({ Name = 'Colour', Color = spec.color, Flag = flag .. '_color', Callback = forceScan })
+        main:CreateSlider({ Name = 'Max distance', Range = { 100, 5000 }, Increment = 50, CurrentValue = 5000, Suffix = ' studs', Flag = flag .. '_dist', Callback = forceScan })
+        if spec.key == 'player' then
+            main:CreateToggle({ Name = 'Hide teammates', CurrentValue = false, Flag = 'esp_player_hideteam', Callback = forceScan })
+            main:CreateColorPicker({ Name = 'Ally colour', Color = esp.Players.AllyColor, Flag = 'esp_player_ally', Callback = forceScan })
+            main:CreateToggle({ Name = 'Show dead in grey', CurrentValue = false, Flag = 'esp_player_dead', Callback = forceScan })
+        end
 
-    local function optionColor(flag)
-        local option = Options[flag]
-        return option and option.Value or Color3.new(1, 1, 1)
+        local lines = sub:CreateGroupbox({ Name = 'Tracer and arrow', Side = 'Left' })
+        local tracer = lines:CreateToggle({ Name = 'Tracer', CurrentValue = spec.tracer, Flag = flag .. '_tracer', Callback = forceScan })
+        local tracerOpts = lines:DependencyBox({ Depends = tracer, Value = true })
+        tracerOpts:CreateDropdown({ Name = 'From', Options = { 'Bottom', 'Center', 'Top', 'Mouse' }, CurrentOption = 'Bottom', Flag = flag .. '_tfrom', Callback = forceScan })
+        tracerOpts:CreateDropdown({ Name = 'To', Options = { 'Feet', 'Center', 'Head' }, CurrentOption = 'Feet', Flag = flag .. '_tto', Callback = forceScan })
+        tracerOpts:CreateSlider({ Name = 'Thickness', Range = { 1, 4 }, Increment = 1, CurrentValue = 2, Flag = flag .. '_tthick', Callback = forceScan })
+        local arrow = lines:CreateToggle({ Name = 'Off-screen arrow', CurrentValue = spec.arrow, Flag = flag .. '_arrow', Callback = forceScan })
+        local arrowOpts = lines:DependencyBox({ Depends = arrow, Value = true })
+        arrowOpts:CreateDropdown({ Name = 'Shape', Options = { 'Arrow', 'Chevron', 'Dot' }, CurrentOption = 'Arrow', Flag = flag .. '_ashape', Callback = forceScan })
+        arrowOpts:CreateDropdown({ Name = 'Placement', Options = { 'Edge', 'Ring' }, CurrentOption = 'Edge', Flag = flag .. '_aplace', Callback = forceScan })
+        arrowOpts:CreateSlider({ Name = 'Size', Range = { 6, 30 }, Increment = 1, CurrentValue = 12, Flag = flag .. '_asize', Callback = forceScan })
+
+        local look = sub:CreateGroupbox({ Name = 'Box and health', Side = 'Right' })
+        local box = look:CreateToggle({ Name = 'Box', CurrentValue = spec.box, Flag = flag .. '_box', Callback = forceScan })
+        local boxOpts = look:DependencyBox({ Depends = box, Value = true })
+        boxOpts:CreateDropdown({ Name = 'Style', Options = { 'Full', 'Corner' }, CurrentOption = 'Full', Flag = flag .. '_boxstyle', Callback = forceScan })
+        boxOpts:CreateSlider({ Name = 'Thickness', Range = { 1, 4 }, Increment = 1, CurrentValue = 1, Flag = flag .. '_boxthick', Callback = forceScan })
+        boxOpts:CreateToggle({ Name = 'Filled', CurrentValue = false, Flag = flag .. '_boxfill', Callback = forceScan })
+        if spec.health then
+            local hp = look:CreateToggle({ Name = 'Health bar', CurrentValue = true, Flag = flag .. '_hp', Callback = forceScan })
+            local hpOpts = look:DependencyBox({ Depends = hp, Value = true })
+            hpOpts:CreateDropdown({ Name = 'Bar side', Options = { 'Left', 'Right', 'Bottom' }, CurrentOption = 'Left', Flag = flag .. '_hpside', Callback = forceScan })
+            hpOpts:CreateToggle({ Name = 'Gradient', CurrentValue = true, Flag = flag .. '_hpgrad', Callback = forceScan })
+            look:CreateToggle({ Name = 'Damage numbers', CurrentValue = true, Flag = flag .. '_dmg', Callback = forceScan })
+        end
+
+        local chamsBox = sub:CreateGroupbox({ Name = 'Chams and skeleton', Side = 'Right' })
+        if spec.skeleton then
+            chamsBox:CreateToggle({ Name = 'Skeleton', CurrentValue = false, Flag = flag .. '_skel', Callback = forceScan })
+        end
+        local chams = chamsBox:CreateToggle({ Name = 'Chams', CurrentValue = spec.chams, Flag = flag .. '_chams', Callback = forceScan })
+        local chamsOpts = chamsBox:DependencyBox({ Depends = chams, Value = true })
+        chamsOpts:CreateSlider({ Name = 'Fill transparency', Range = { 0, 1 }, Increment = 0.05, CurrentValue = 0.65, Flag = flag .. '_chfill', Callback = forceScan })
+        chamsOpts:CreateToggle({ Name = 'Through walls', CurrentValue = true, Flag = flag .. '_chwall', Callback = forceScan })
     end
 
     for _, spec in ipairs(kinds) do
-        local page = Tabs.Visuals:AddSubTab(spec.title)
-        local group = page:AddLeftGroupbox(spec.title)
-        local flag = 'esp_' .. spec.key
-        local enabled = group:AddToggle(flag .. '_on', { Text = 'Enabled', Default = spec.on })
-        enabled:AddColorPicker(flag .. '_color', { Default = spec.color, Title = 'Colour' })
-        enabled:OnChanged(function() espForceScan = true end)
-        group:AddToggle(flag .. '_box', { Text = 'Box', Default = spec.box }):OnChanged(function() espForceScan = true end)
-        group:AddToggle(flag .. '_hp', { Text = 'Health and damage', Default = spec.health }):OnChanged(function() espForceScan = true end)
+        local okPage, errPage = pcall(buildPage, spec)
+        if not okPage then warn('[ESP page ' .. spec.title .. '] ' .. tostring(errPage)) end
     end
 
-    local scanPage = Tabs.Visuals:AddSubTab('Scanner')
-    local scanGroup = scanPage:AddLeftGroupbox('Scanner')
-    scanGroup:AddSlider('esp_obj_scan', { Text = 'Scan Interval', Min = 0.05, Max = 1, Default = 0.2, Rounding = 2, Suffix = ' s' })
-    scanGroup:AddButton('Rescan Now', function() espForceScan = true end)
-    scanGroup:AddButton('ESP Diagnostics', function()
-        local count = 0
-        for _ in pairs(espObjectOf) do count += 1 end
-        Library:Notify(string.format('Actors: %d | ESP objects: %d', #(Combat.actors or {}), count))
+    local okScanner, errScanner = pcall(function()
+        local scanPage = tab:CreateSubTab({ Name = 'Scanner' })
+        local scanBox = scanPage:CreateGroupbox({ Name = 'Scanner', Side = 'Left' })
+        scanBox:CreateSlider({ Name = 'Scan interval', Range = { 0.05, 1 }, Increment = 0.05, CurrentValue = 0.2, Suffix = ' s', Flag = 'esp_obj_scan' })
+        scanBox:CreateButton({ Name = 'Rescan now', Callback = forceScan })
+        scanBox:CreateButton({ Name = 'Status', Callback = function()
+            local mv = Combat.Movement or {}
+            local count = 0
+            for _ in pairs(espObjectOf) do count = count + 1 end
+            local lastError = mv.healError or mv.bunnyError or mv.sprintInputError or mv.fallError or 'none'
+            Library:Notify(string.format('actors %d | esp objects %d | move hooks %s | input %s | heal %s | enum %s | last error: %s',
+                #(Combat.actors or {}), count, tostring(mv.installed == true), tostring(mv.inputService ~= nil),
+                tostring(mv.medicalInterface ~= nil), tostring(mv.heightStates ~= nil), tostring(lastError)))
+        end })
     end)
-
-    -- The lib's pages follow ours: Player rules, Boxes, Highlight, Lines, Health, Colours and Preview.
-    Library.ESP:Build(libTab, HawkWindow)
-    Library.ESP.Players.Enabled = false
+    if not okScanner then warn('[ESP scanner] ' .. tostring(errScanner)) end
 
     local function espVehicles()
         if espVehicleService then return espVehicleService end
@@ -2202,12 +2285,41 @@ do
         return espVehicleService
     end
 
+    -- The settings of one kind, read from its page.
+    local function readKind(spec)
+        local f = 'esp_' .. spec.key
+        return {
+            on = read(f .. '_on') == true,
+            color = read(f .. '_color') or spec.color,
+            dist = tonumber(read(f .. '_dist')) or 5000,
+            box = read(f .. '_box') == true,
+            boxStyle = read(f .. '_boxstyle') or 'Full',
+            boxThick = tonumber(read(f .. '_boxthick')) or 1,
+            boxFill = read(f .. '_boxfill') == true,
+            hp = spec.health and read(f .. '_hp') == true,
+            hpSide = read(f .. '_hpside') or 'Left',
+            hpGrad = read(f .. '_hpgrad') ~= false,
+            dmg = spec.health and read(f .. '_dmg') ~= false,
+            skel = read(f .. '_skel') == true,
+            tracer = read(f .. '_tracer') == true,
+            tFrom = read(f .. '_tfrom') or 'Bottom',
+            tTo = read(f .. '_tto') or 'Feet',
+            tThick = tonumber(read(f .. '_tthick')) or 2,
+            arrow = read(f .. '_arrow') == true,
+            aShape = read(f .. '_ashape') or 'Arrow',
+            aPlace = read(f .. '_aplace') or 'Edge',
+            aSize = tonumber(read(f .. '_asize')) or 12,
+            chams = read(f .. '_chams') == true,
+            chFill = tonumber(read(f .. '_chfill')) or 0.65,
+            chWall = read(f .. '_chwall') ~= false,
+        }
+    end
+
     -- Everything that should have an ESP object right now: model -> { name, kind, actor? }.
     local function espWanted()
         local wanted = {}
-        local players = Library.ESP.Players
-        local hideAllies = players.HideTeammates == true
-        local showDead = Library.ESP.GlobalConfig.ShowDead == true
+        local hideAllies = read('esp_player_hideteam') == true
+        local showDead = read('esp_player_dead') == true
         Combat.Sync()
         for _, actor in ipairs(Combat.actors or {}) do
             local kind = Combat.Kind(actor)
@@ -2217,25 +2329,25 @@ do
                 if kind == 'Players' then
                     local owner = actor.Owner
                     local ally = Combat.IsTeammate(actor)
-                    if optionOn('esp_player_on') and typeof(owner) == 'Instance' and owner:IsA('Player')
+                    if cfgOf.player.on and typeof(owner) == 'Instance' and owner:IsA('Player')
                         and (alive or showDead) and not (hideAllies and ally) then
                         local name = owner.DisplayName ~= '' and owner.DisplayName or owner.Name
                         wanted[model] = { name = name, kind = 'player', alive = alive, ally = ally, actor = actor }
                     end
                 elseif not alive then
-                    if optionOn('esp_corpse_on') then
+                    if cfgOf.corpse.on then
                         wanted[model] = { name = 'Corpse: ' .. (actor.Zombie and 'Zombie' or 'NPC'), kind = 'corpse' }
                     end
                 elseif kind == 'Zombies' then
-                    if optionOn('esp_zombie_on') then
+                    if cfgOf.zombie.on then
                         wanted[model] = { name = (model.Name:gsub('^AI_', ''):gsub('_+', ' ')), kind = 'zombie', actor = actor }
                     end
-                elseif optionOn('esp_npc_on') then
+                elseif cfgOf.npc.on then
                     wanted[model] = { name = tostring(actor.DisplayName or model.Name), kind = 'npc', actor = actor }
                 end
             end
         end
-        if optionOn('esp_vehicle_on') then
+        if cfgOf.vehicle.on then
             local service = espVehicles()
             for _, vehicle in pairs(service and service.Vehicles or {}) do
                 local model = vehicle.Model
@@ -2247,28 +2359,17 @@ do
         return wanted
     end
 
-    -- Colour and Box of an object follow its kind's page every scan. The lib's health bar stays off here.
-    local function espStyle(object, want)
-        local settings = object.CurrentSettings
-        local flag = 'esp_' .. want.kind
-        local color = optionColor(flag .. '_color')
+    -- Players use the ally colour for teammates and grey when dead; every other kind uses its page colour.
+    local function colourFor(want, cfg)
         if want.kind == 'player' then
-            if not want.alive then
-                color = Color3.fromRGB(120, 120, 120)
-            elseif want.ally then
-                color = Library.ESP.Players.AllyColor
-            end
+            if not want.alive then return Color3.fromRGB(120, 120, 120) end
+            if want.ally then return read('esp_player_ally') or esp.Players.AllyColor end
         end
-        settings.Color = color
-        if settings.Box2D then
-            settings.Box2D.Enabled = optionOn(flag .. '_box')
-            settings.Box2D.Color = color
-        end
-        if settings.Health then settings.Health.Enabled = false end
+        return cfg.color
     end
 
-    -- The health of an actor as (current, maximum), from the hub's own data. Zombies keep it in a table.
-    local function healthOf(actor)
+    -- The health the game keeps for an actor: its current and maximum, or nothing while the game gives none.
+    local function actorHealth(actor)
         local health, maximum = actor.Health, actor.MaxHealth
         if type(health) == 'table' then
             maximum = health.Max or health.MaxHealth or maximum
@@ -2279,121 +2380,68 @@ do
         return health, maximum
     end
 
-    local function healthOn(kind)
-        return optionOn('esp_' .. kind .. '_hp')
+    -- The lib reads ESP.Adapter.Health every frame for the health bar and the damage numbers. Only an object with an actor
+    -- answers (an NPC or a zombie, set in applyStyle); a player has none and keeps its humanoid.
+    esp.Adapter = esp.Adapter or {}
+    esp.Adapter.Health = function(model, object)
+        local actor = object and object.Actor
+        if actor then
+            return actorHealth(actor)
+        end
+        return nil
     end
 
-    local function barFor(actor)
-        local bar = overlay.bars[actor]
-        if bar then return bar end
-        local back = Instance.new('Frame')
-        back.BackgroundColor3 = Color3.new(0, 0, 0)
-        back.BackgroundTransparency = 0.1
-        back.BorderSizePixel = 0
-        back.ZIndex = 4
-        back.Visible = false
-        back.Parent = Combat.Gui()
-        local fill = Instance.new('Frame')
-        fill.BorderSizePixel = 0
-        fill.ZIndex = 5
-        fill.Parent = back
-        bar = { back = back, fill = fill }
-        overlay.bars[actor] = bar
-        return bar
-    end
-
-    -- A damage or heal number above a bar. It rises and fades for about a second.
-    local function spawnPopup(delta, x, y)
-        local label = Instance.new('TextLabel')
-        label.AnchorPoint = Vector2.new(0.5, 1)
-        label.Size = UDim2.fromOffset(72, 16)
-        label.BackgroundTransparency = 1
-        label.Font = Enum.Font.GothamBold
-        label.TextSize = 14
-        label.TextStrokeTransparency = 0
-        label.TextColor3 = delta < 0 and Color3.fromRGB(255, 70, 70) or Color3.fromRGB(90, 255, 120)
-        label.Text = (delta < 0 and '-' or '+') .. tostring(math.floor(math.abs(delta) + 0.5))
-        label.ZIndex = 6
-        label.Parent = Combat.Gui()
-        overlay.popups[#overlay.popups + 1] = { label = label, at = os.clock(), x = x, y = y }
-        if #overlay.popups > 30 then
-            overlay.popups[1].label:Destroy()
-            table.remove(overlay.popups, 1)
-        end
-    end
-
-    -- Once per frame: each target's bar beside its box, the damage numbers when its health changes, then the numbers rise.
-    local function renderHealth()
-        local cam = workspace.CurrentCamera
-        local health = Library.ESP.Settings.Health
-        local fromRight = health.Side == 'Right'
-        local gradient = health.Gradient ~= false
-        local colourOf = Library.ESP.HealthColor
-        for _, target in ipairs(overlay.targets) do
-            local actor, kind = target.actor, target.kind
-            local state = overlay.states[actor]
-            if state == nil then
-                state = {}
-                overlay.states[actor] = state
-            end
-            local root = actor.RootPart
-            local top, bottom = nil, nil
-            if cam and typeof(root) == 'Instance' and root.Parent then
-                local up = cam:WorldToViewportPoint(root.Position + Vector3.new(0, 3.4, 0))
-                local down = cam:WorldToViewportPoint(root.Position - Vector3.new(0, 3.4, 0))
-                if up.Z > 0 and down.Z > 0 then
-                    top, bottom = up, down
-                end
-            end
-            if top then
-                state.height = math.abs(bottom.Y - top.Y)
-                state.x = top.X + (fromRight and 1 or -1) * (state.height * 0.25 + 5)
-                state.y = math.min(top.Y, bottom.Y)
-            end
-            local hp, maximum = healthOf(actor)
-            if hp then
-                if state.hp and state.x and math.abs(hp - state.hp) >= 0.5 and healthOn(kind) then
-                    spawnPopup(hp - state.hp, state.x, state.y - 4)
-                end
-                state.hp = hp
-                state.max = maximum or math.max(state.max or 0, hp)
-            end
-            local bar = overlay.bars[actor]
-            if top and hp and hp > 0 and actor.Alive ~= false and healthOn(kind) and health.Enabled ~= false then
-                bar = barFor(actor)
-                local fraction = math.clamp(hp / state.max, 0, 1)
-                local height = state.height
-                bar.back.Position = UDim2.fromOffset(state.x - 2, state.y - 1)
-                bar.back.Size = UDim2.fromOffset(4, height + 2)
-                bar.back.Visible = true
-                bar.fill.Position = UDim2.fromOffset(1, 1 + height * (1 - fraction))
-                bar.fill.Size = UDim2.fromOffset(2, height * fraction)
-                bar.fill.BackgroundColor3 = (gradient and colourOf and colourOf(fraction)) or Color3.fromRGB(90, 255, 120)
-            elseif bar then
-                bar.back.Visible = false
-            end
-        end
-        local now = os.clock()
-        for i = #overlay.popups, 1, -1 do
-            local popup = overlay.popups[i]
-            local age = now - popup.at
-            if age > 1.1 then
-                popup.label:Destroy()
-                table.remove(overlay.popups, i)
-            else
-                local fade = math.clamp((age - 0.6) / 0.5, 0, 1)
-                popup.label.Position = UDim2.fromOffset(popup.x, popup.y - age * 34)
-                popup.label.TextTransparency = fade
-                popup.label.TextStrokeTransparency = fade
-            end
-        end
+    -- Writes the kind's page onto one object. The lib draws the object from these values.
+    local function applyStyle(object, want)
+        local cfg = cfgOf[want.kind]
+        local s = object.CurrentSettings
+        if type(s) ~= 'table' or cfg == nil then return end
+        local color = colourFor(want, cfg)
+        s.Color = color
+        s.MaxDistance = cfg.dist
+        -- An NPC or a zombie keeps its health on its actor, which the lib reads through ESP.Adapter.Health. A player has no actor.
+        object.Actor = (want.kind == 'npc' or want.kind == 'zombie') and want.actor or nil
+        local box = s.Box2D
+        box.Enabled = cfg.box
+        box.Color = color
+        box.Style = cfg.boxStyle
+        box.Thickness = cfg.boxThick
+        box.Filled = cfg.boxFill
+        local bar = s.Health
+        bar.Enabled = cfg.hp
+        bar.Side = cfg.hpSide
+        bar.Gradient = cfg.hpGrad
+        local tr = s.Tracer
+        tr.Enabled = cfg.tracer
+        tr.Color = color
+        tr.From = cfg.tFrom
+        tr.To = cfg.tTo
+        tr.Thickness = cfg.tThick
+        local ar = s.Arrow
+        ar.Enabled = cfg.arrow
+        ar.Color = color
+        ar.Shape = cfg.aShape
+        ar.Placement = cfg.aPlace
+        ar.Size = cfg.aSize
+        local sk = s.Skeleton
+        sk.Enabled = cfg.skel
+        sk.Color = color
+        s.FillColor = color
+        s.OutlineColor = color
+        s.FillTransparency = cfg.chams and cfg.chFill or 1
+        s.OutlineTransparency = cfg.chams and 0 or 1
+        s.HighlightDepth = cfg.chWall and 'Through walls' or 'Behind walls'
+        -- The damage numbers are a component of the object, so the kind's switch is that component's visibility.
+        local damage = object.Components and object.Components.Damage
+        if damage then damage.Visible = cfg.dmg == true end
     end
 
     local function espSync()
-        -- A template import can switch the lib's player sync back on, so it is set off on every scan.
-        Library.ESP.Players.Enabled = false
-        -- The lib's damage numbers would double the hub's own on players, so they stay off.
-        Library.ESP.GlobalConfig.DamageText = false
+        esp.Players.Enabled = false
+        G.DamageText = true
+        for _, spec in ipairs(kinds) do
+            cfgOf[spec.key] = readKind(spec)
+        end
         local wanted = espWanted()
         for model, object in pairs(espObjectOf) do
             local want = wanted[model]
@@ -2403,16 +2451,11 @@ do
                 espNameOf[model] = nil
             end
         end
-        local targets = {}
         for model, want in pairs(wanted) do
             local object = espObjectOf[model]
             if object == nil then
-                -- A copy of the lib's template, so the object takes the same box and text settings.
                 local ok, made = pcall(function()
-                    local settings = deepCopy(Library.ESP.Settings)
-                    settings.Model = model
-                    settings.Name = want.name
-                    return Library.ESP:Add(settings)
+                    return esp:Add({ Model = model, Name = want.name, ESPType = 'Highlight' })
                 end)
                 if ok and made then
                     object = made
@@ -2421,38 +2464,17 @@ do
                 end
             end
             if object then
-                espStyle(object, want)
-                if want.actor then targets[#targets + 1] = { actor = want.actor, kind = want.kind } end
-            end
-        end
-        overlay.targets = targets
-        local keep = {}
-        for _, target in ipairs(targets) do keep[target.actor] = true end
-        for actor, bar in pairs(overlay.bars) do
-            if not keep[actor] then
-                bar.back:Destroy()
-                overlay.bars[actor] = nil
+                applyStyle(object, want)
             end
         end
     end
 
-    table.insert(Combat.connections, AimRunService.RenderStepped:Connect(function()
-        if Library.Unloaded then return end
-        local ok, err = pcall(renderHealth)
-        if not ok and not overlay.warned then
-            overlay.warned = true
-            warn('[ESP health] ' .. tostring(err))
-        end
-    end))
-
     task.spawn(function()
         while not Library.Unloaded do
-            -- The overlay is parented once the player's GUI exists, so it is checked on every pass.
-            Combat.Gui()
             local now = os.clock()
-            if espForceScan or now >= espNextScan then
-                espForceScan = false
-                espNextScan = now + (Options.esp_obj_scan and Options.esp_obj_scan.Value or 0.2)
+            if espForce or now >= espNextScan then
+                espForce = false
+                espNextScan = now + (tonumber(read('esp_obj_scan')) or 0.2)
                 local ok, err = pcall(espSync)
                 if not ok and not espScanWarned then
                     espScanWarned = true
@@ -2462,138 +2484,184 @@ do
             task.wait(0.05)
         end
     end)
+
     HawkWindow:OnUnload(function()
         Library.Unloaded = true
-        for _, bar in pairs(overlay.bars) do bar.back:Destroy() end
-        for _, popup in ipairs(overlay.popups) do popup.label:Destroy() end
-        overlay.bars, overlay.popups, overlay.targets = {}, {}, {}
-        if Combat.overlayGui then
-            Combat.overlayGui:Destroy()
-            Combat.overlayGui = nil
-        end
+        pcall(function() esp:Destroy() end)
+        espObjectOf, espNameOf = {}, {}
     end)
 end
-local SharedLeft = SharedPage:AddSection({Title = "Settings", Side = "Left"})
-
-
--- ── NIGHT VISION / THERMAL ────────────────────────────────────────
+-- ── VISUALS SETTINGS: the ESP text switches, night vision and the preset builder, on the native HawkTokaiLib page.
 do
-    local nvEffect,nvActive,nvMode=nil,false,"Night Vision"
-    local NV_BUILTIN_KEYS={"Night Vision","Thermal"}
-    local NV_BUILTIN_CFG={
-        ["Night Vision"]={Brightness=0.5,Contrast=0.1,Saturation=-0.8,TintColor=Color3.fromRGB(130,255,130)},
-        ["Thermal"]     ={Brightness=0.3,Contrast=0.5,Saturation=-1,  TintColor=Color3.fromRGB(255,120,40)},
-    }
-    local NV_PRESET_FILE="Tokaihub/BRM5/nv_presets.json"
-    local userPresets={}
-    pcall(function()
-        if isfile(NV_PRESET_FILE) then
-            local ok,decoded=pcall(function()
-                return game:GetService("HttpService"):JSONDecode(readfile(NV_PRESET_FILE))
-            end)
-            if ok and type(decoded)=="table" then
-                for name,cfg in pairs(decoded) do
-                    if type(cfg)=="table" then
-                        userPresets[name]={
-                            Brightness=tonumber(cfg.Brightness) or 0,
-                            Contrast  =tonumber(cfg.Contrast)   or 0,
-                            Saturation=tonumber(cfg.Saturation) or 0,
-                            TintColor =Color3.fromRGB(
-                                tonumber(cfg.R) or 255,
-                                tonumber(cfg.G) or 255,
-                                tonumber(cfg.B) or 255),
-                        }
+    local esp = Library.ESP
+    local G = esp.GlobalConfig
+    local Flags = HawkLib.Flags
+
+    -- The value of a control by its flag. Nil while the control does not exist.
+    local function read(flag)
+        local element = Flags[flag]
+        if element == nil then return nil end
+        local ok, value = pcall(function() return element:Get() end)
+        if ok then return value end
+        return element.Value
+    end
+
+    local okSettings, errSettings = pcall(function()
+        local page = Tabs.Visuals.Hawk:CreateSubTab({ Name = 'Settings' })
+
+        local text = page:CreateGroupbox({ Name = 'ESP text', Side = 'Left' })
+        text:CreateToggle({ Name = 'Names', CurrentValue = true, Flag = 'esp_show_names', Callback = function(on) G.Billboards = on == true end })
+        text:CreateToggle({ Name = 'Distance', CurrentValue = true, Flag = 'esp_show_dist', Callback = function(on) G.Distance = on == true end })
+        text:CreateToggle({ Name = 'Distance in metres', CurrentValue = true, Flag = 'esp_meters', Callback = function(on) G.Meters = on == true end })
+        text:CreateToggle({ Name = 'Text scales with the box', CurrentValue = true, Flag = 'esp_dyntext', Callback = function(on) G.DynamicText = on == true end })
+        text:CreateToggle({ Name = 'Head dots, every kind', CurrentValue = false, Flag = 'esp_headdots', Callback = function(on) G.HeadDots = on == true end })
+        text:CreateToggle({ Name = 'Health number', CurrentValue = false, Flag = 'esp_healthtext', Callback = function(on) G.HealthText = on == true end })
+
+        -- Night vision: one ColorCorrectionEffect in Lighting, with the look of the chosen preset.
+        local nvEffect, nvActive, nvMode = nil, false, 'Night Vision'
+        local NV_BUILTIN_CFG = {
+            ['Night Vision'] = { Brightness = 0.5, Contrast = 0.1, Saturation = -0.8, TintColor = Color3.fromRGB(130, 255, 130) },
+            ['Thermal'] = { Brightness = 0.3, Contrast = 0.5, Saturation = -1, TintColor = Color3.fromRGB(255, 120, 40) },
+        }
+        local NV_PRESET_FILE = 'Tokaihub/BRM5/nv_presets.json'
+        local userPresets = {}
+        pcall(function()
+            if isfile(NV_PRESET_FILE) then
+                local ok, decoded = pcall(function()
+                    return game:GetService('HttpService'):JSONDecode(readfile(NV_PRESET_FILE))
+                end)
+                if ok and type(decoded) == 'table' then
+                    for name, cfg in pairs(decoded) do
+                        if type(cfg) == 'table' then
+                            userPresets[name] = {
+                                Brightness = tonumber(cfg.Brightness) or 0,
+                                Contrast = tonumber(cfg.Contrast) or 0,
+                                Saturation = tonumber(cfg.Saturation) or 0,
+                                TintColor = Color3.fromRGB(tonumber(cfg.R) or 255, tonumber(cfg.G) or 255, tonumber(cfg.B) or 255),
+                            }
+                        end
                     end
                 end
             end
-        end
-    end)
-    local function savePresetsFile()
-        pcall(function()
-            local data={}
-            for name,cfg in pairs(userPresets) do
-                data[name]={
-                    Brightness=cfg.Brightness, Contrast=cfg.Contrast, Saturation=cfg.Saturation,
-                    R=math.floor(cfg.TintColor.R*255+0.5),
-                    G=math.floor(cfg.TintColor.G*255+0.5),
-                    B=math.floor(cfg.TintColor.B*255+0.5),
-                }
-            end
-            if not isfolder("Tokaihub/BRM5") then makefolder("Tokaihub/BRM5") end
-            writefile(NV_PRESET_FILE,game:GetService("HttpService"):JSONEncode(data))
         end)
-    end
-    local function getDropdownList()
-        local list={}
-        for _,n in ipairs(NV_BUILTIN_KEYS) do list[#list+1]=n end
-        local userNames={}
-        for name in pairs(userPresets) do userNames[#userNames+1]=name end
-        table.sort(userNames)
-        for _,n in ipairs(userNames) do list[#list+1]=n end
-        return list
-    end
-    local function applyNV()
-        if not nvActive then
-            if nvEffect then nvEffect:Destroy();nvEffect=nil end;return
+
+        local function savePresetsFile()
+            pcall(function()
+                local data = {}
+                for name, cfg in pairs(userPresets) do
+                    data[name] = {
+                        Brightness = cfg.Brightness, Contrast = cfg.Contrast, Saturation = cfg.Saturation,
+                        R = math.floor(cfg.TintColor.R * 255 + 0.5),
+                        G = math.floor(cfg.TintColor.G * 255 + 0.5),
+                        B = math.floor(cfg.TintColor.B * 255 + 0.5),
+                    }
+                end
+                if not isfolder('Tokaihub/BRM5') then makefolder('Tokaihub/BRM5') end
+                writefile(NV_PRESET_FILE, game:GetService('HttpService'):JSONEncode(data))
+            end)
         end
-        local Lighting=game:GetService("Lighting")
-        if not nvEffect or not nvEffect.Parent then
-            nvEffect=Instance.new("ColorCorrectionEffect")
-            nvEffect.Name="ERISKOI_NV";nvEffect.Parent=Lighting
+
+        local function presetNames()
+            local list = { 'Night Vision', 'Thermal' }
+            local userNames = {}
+            for name in pairs(userPresets) do userNames[#userNames + 1] = name end
+            table.sort(userNames)
+            for _, name in ipairs(userNames) do list[#list + 1] = name end
+            return list
         end
-        local cfg=NV_BUILTIN_CFG[nvMode] or userPresets[nvMode] or NV_BUILTIN_CFG["Night Vision"]
-        nvEffect.Brightness=cfg.Brightness;nvEffect.Contrast=cfg.Contrast
-        nvEffect.Saturation=cfg.Saturation;nvEffect.TintColor=cfg.TintColor
-    end
-    SharedLeft:AddToggle({Text="Night Vision",Flag="nv_enabled",Default=false,
-        Callback=function(v) nvActive=v;applyNV() end})
-    SharedLeft:AddDropdown({Text="NV Mode",Flag="nv_mode",
-        Options=getDropdownList(),Default="Night Vision",
-        Callback=function(v) nvMode=v;applyNV() end})
-    -- Preset builder on the right side of the settings page
-    local NVPresetSec=SharedPage:AddSection({Title="NV Preset Builder",Side="Right"})
-    local NVRaw=SharedPage.Groups[#SharedPage.Groups]
-    NVRaw:AddInput("nv_preset_name",{Text="Preset Name",Placeholder="Enter name...",Default=""})
-    NVRaw:AddSlider("nv_build_brightness",{Text="Brightness",Min=-1,Max=1,Default=0,Rounding=2,Suffix=""})
-    NVRaw:AddSlider("nv_build_contrast",  {Text="Contrast",  Min=-1,Max=1,Default=0,Rounding=2,Suffix=""})
-    NVRaw:AddSlider("nv_build_saturation",{Text="Saturation",Min=-1,Max=1,Default=0,Rounding=2,Suffix=""})
-    NVPresetSec:AddToggle({Text="Custom Tint",Flag="nv_build_tint_enabled",Default=false,Callback=function() end})
-    NVPresetSec:AddColorPicker({Text="Tint Color",Flag="nv_build_tint",
-        Default=Color3.fromRGB(130,255,130),Callback=function() end})
-    NVRaw:AddButton("Save Preset",function()
-        local name=Options["nv_preset_name"] and tostring(Options["nv_preset_name"].Value) or ""
-        name=name:gsub("^%s+",""):gsub("%s+$","")
-        if name=="" then Library:Notify("Enter a preset name first.");return end
-        if NV_BUILTIN_CFG[name] then Library:Notify("Cannot overwrite built-in preset.");return end
-        local tintEnabled=Options["nv_build_tint_enabled"] and Options["nv_build_tint_enabled"].Value or false
-        local tintColor=tintEnabled and Options["nv_build_tint"] and Options["nv_build_tint"].Value or Color3.fromRGB(255,255,255)
-        userPresets[name]={
-            Brightness=Options["nv_build_brightness"] and Options["nv_build_brightness"].Value or 0,
-            Contrast  =Options["nv_build_contrast"]   and Options["nv_build_contrast"].Value   or 0,
-            Saturation=Options["nv_build_saturation"] and Options["nv_build_saturation"].Value or 0,
-            TintColor =tintColor,
-        }
-        savePresetsFile()
-        Options["nv_mode"]:SetValues(getDropdownList())
-        Library:Notify("Preset '"..name.."' saved.")
+
+        local function applyNV()
+            if not nvActive then
+                if nvEffect then
+                    nvEffect:Destroy()
+                    nvEffect = nil
+                end
+                return
+            end
+            local Lighting = game:GetService('Lighting')
+            if not nvEffect or not nvEffect.Parent then
+                nvEffect = Instance.new('ColorCorrectionEffect')
+                nvEffect.Name = 'ERISKOI_NV'
+                nvEffect.Parent = Lighting
+            end
+            local cfg = NV_BUILTIN_CFG[nvMode] or userPresets[nvMode] or NV_BUILTIN_CFG['Night Vision']
+            nvEffect.Brightness = cfg.Brightness
+            nvEffect.Contrast = cfg.Contrast
+            nvEffect.Saturation = cfg.Saturation
+            nvEffect.TintColor = cfg.TintColor
+        end
+
+        local night = page:CreateGroupbox({ Name = 'Night vision', Side = 'Left' })
+        night:CreateToggle({ Name = 'Night vision', CurrentValue = false, Flag = 'nv_enabled', Callback = function(on)
+            nvActive = on == true
+            applyNV()
+        end })
+        local nvDrop = night:CreateDropdown({ Name = 'Look', Options = presetNames(), CurrentOption = 'Night Vision', Flag = 'nv_mode', Callback = function(value)
+            nvMode = value
+            applyNV()
+        end })
+        night:CreateButton({ Name = 'Delete the selected preset', Callback = function()
+            if NV_BUILTIN_CFG[nvMode] then
+                Library:Notify('Cannot delete a built-in preset.')
+                return
+            end
+            if not userPresets[nvMode] then
+                Library:Notify('No custom preset selected.')
+                return
+            end
+            local deleted = nvMode
+            userPresets[nvMode] = nil
+            savePresetsFile()
+            nvMode = 'Night Vision'
+            nvDrop:Refresh(presetNames(), false, true)
+            nvDrop:Set('Night Vision', true)
+            applyNV()
+            Library:Notify("Preset '" .. deleted .. "' deleted.")
+        end })
+
+        local build = page:CreateGroupbox({ Name = 'Build a preset', Side = 'Right' })
+        build:CreateInput({ Name = 'Preset name', PlaceholderText = 'Enter a name', CurrentValue = '', Flag = 'nv_preset_name', Callback = function() end })
+        build:CreateSlider({ Name = 'Brightness', Range = { -1, 1 }, Increment = 0.05, CurrentValue = 0, Flag = 'nv_build_brightness', Callback = function() end })
+        build:CreateSlider({ Name = 'Contrast', Range = { -1, 1 }, Increment = 0.05, CurrentValue = 0, Flag = 'nv_build_contrast', Callback = function() end })
+        build:CreateSlider({ Name = 'Saturation', Range = { -1, 1 }, Increment = 0.05, CurrentValue = 0, Flag = 'nv_build_saturation', Callback = function() end })
+        build:CreateToggle({ Name = 'Custom tint', CurrentValue = false, Flag = 'nv_build_tint_enabled', Callback = function() end })
+        build:CreateColorPicker({ Name = 'Tint colour', Color = Color3.fromRGB(130, 255, 130), Flag = 'nv_build_tint', Callback = function() end })
+        build:CreateButton({ Name = 'Save preset', Style = 'Primary', Callback = function()
+            local name = tostring(read('nv_preset_name') or '')
+            name = name:gsub('^%s+', ''):gsub('%s+$', '')
+            if name == '' then
+                Library:Notify('Enter a preset name first.')
+                return
+            end
+            if NV_BUILTIN_CFG[name] then
+                Library:Notify('Cannot overwrite a built-in preset.')
+                return
+            end
+            local tint = Color3.fromRGB(255, 255, 255)
+            if read('nv_build_tint_enabled') == true then
+                tint = read('nv_build_tint') or tint
+            end
+            userPresets[name] = {
+                Brightness = tonumber(read('nv_build_brightness')) or 0,
+                Contrast = tonumber(read('nv_build_contrast')) or 0,
+                Saturation = tonumber(read('nv_build_saturation')) or 0,
+                TintColor = tint,
+            }
+            savePresetsFile()
+            nvDrop:Refresh(presetNames(), true, true)
+            Library:Notify("Preset '" .. name .. "' saved.")
+        end })
+
+        local prevDestroyNV = Combat.Destroy
+        Combat.Destroy = function()
+            if nvEffect then
+                nvEffect:Destroy()
+                nvEffect = nil
+            end
+            prevDestroyNV()
+        end
     end)
-    NVRaw:AddButton("Delete Selected",function()
-        if NV_BUILTIN_CFG[nvMode] then Library:Notify("Cannot delete a built-in preset.");return end
-        if not userPresets[nvMode] then Library:Notify("No custom preset selected.");return end
-        local deleted=nvMode
-        userPresets[nvMode]=nil
-        savePresetsFile()
-        nvMode="Night Vision"
-        Options["nv_mode"]:SetValues(getDropdownList())
-        Options["nv_mode"]:SetValue("Night Vision")
-        applyNV()
-        Library:Notify("Preset '"..deleted.."' deleted.")
-    end)
-    local prevDestroyNV=Combat.Destroy
-    Combat.Destroy=function()
-        if nvEffect then nvEffect:Destroy();nvEffect=nil end
-        prevDestroyNV()
-    end
+    if not okSettings then warn('[Visuals settings] ' .. tostring(errSettings)) end
 end
 
 
@@ -2768,6 +2836,13 @@ do
         return HawkWindow.Open or Library:IsTyping()
             or not input or input.PauseOpen or input.InventoryOpen or input.RadialOpen
     end
+    -- The menus that block the actions: the window, typing, and the game's pause, inventory and radial menus.
+    function M.MenusBlocked()
+        local input=M.inputService
+        if HawkWindow.Open or Library:IsTyping() then return true end
+        if input==nil then return false end
+        return input.PauseOpen==true or input.InventoryOpen==true or input.RadialOpen==true
+    end
     function M.ShouldAvoidHeal(actor)
         local avoid=M.HealAvoid
         if not next(avoid) then return false end
@@ -2782,7 +2857,9 @@ do
     function M.StepAutoHeal(now)
         if not M.AutoHeal or now<M.nextHealCheck then return end
         M.nextHealCheck=now+.25
-        if now<M.nextHeal or not M.medicalInterface or M.InputBlocked() then return end
+        if now<M.nextHeal or not M.medicalInterface then return end
+        local okMenu,menuBlocked=pcall(M.MenusBlocked)
+        if not okMenu or menuBlocked then return end
         local service=Combat.Service()
         local actor=service and service.Replicator and service.Replicator.LocalActor
         if not actor or actor.Alive==false or actor.Downed or actor.Frozen or actor.Forced then return end
@@ -2881,6 +2958,18 @@ do
                     end
                 end
                 if standing~=nil then break end
+            end
+        end
+        if standing==nil then
+            -- Some phones hide the controller upvalues. The enum is the same table the Enum module returns.
+            for _,m in ipairs(Combat.AllModules()) do
+                if standing==nil and m.Name=="Enum" then
+                    local okEnum,value=pcall(require,m)
+                    if okEnum and type(value)=="table" and type(value.CharacterHeightState)=="table" then
+                        M.heightStates=value.CharacterHeightState
+                        standing=value.CharacterHeightState.Standing
+                    end
+                end
             end
         end
         if standing==nil then warn("[Movements] Sprint options unavailable: controller enum could not be resolved") end
@@ -3083,7 +3172,7 @@ do
         end
         if not M.installed and tick()> (M.nextResolve or 0) then
             M.nextResolve=tick()+2
-            for _,module in ipairs(getloadedmodules()) do
+            for _,module in ipairs(Combat.AllModules()) do
                 if module.Name=="CharacterController" then
                     local ok,class=pcall(require,module)
                     if ok and type(class)=="table" then
