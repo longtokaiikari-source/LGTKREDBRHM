@@ -642,6 +642,11 @@ end
 function Combat.IsTouch()
     return AimUIS.TouchEnabled and not AimUIS.KeyboardEnabled
 end
+-- The menu blocks clicks and actions only while it is open and shown. Window:Minimize keeps Open true, so a
+-- minimized window counts as closed.
+function Combat.MenuOpen()
+    return HawkWindow ~= nil and HawkWindow.Open == true and HawkWindow.Minimized ~= true
+end
 -- One overlay ScreenGui for the FOV rings and the ESP health bars. Destroyed on unload.
 function Combat.Gui()
     local gui=Combat.overlayGui
@@ -1201,7 +1206,7 @@ function Combat.Discharge(weapon)
         if ok and ret~=false then return true end
         Combat.WarnShot('Discharge: '..(ok and 'refused' or tostring(ret)))
     end
-    if not (HawkWindow and HawkWindow.Open) then Combat.Fire() end
+    if not Combat.MenuOpen() then Combat.Fire() end
     return true
 end
 -- Triggerbot shot: direct discharge when a firearm is equipped (works without a mouse); a mouse click
@@ -1211,7 +1216,7 @@ function Combat.Shoot()
     if weapon and weapon._firearm then
         if weapon._reloading or not Combat.HasAmmo(weapon) then return end
         Combat.Discharge(weapon)
-    elseif not (HawkWindow and HawkWindow.Open) then
+    elseif not Combat.MenuOpen() then
         Combat.Fire()
     end
 end
@@ -1307,7 +1312,7 @@ function Combat.Frame(dt)
         Combat.retryAt=os.clock()+2
         Combat.Install()
     end
-    local menuOpen=HawkWindow.Open
+    local menuOpen=Combat.MenuOpen()
     local blocked=menuOpen or Library:IsTyping()
     Combat.silentActive=Combat.KeyActive(SilentKeyPicker,keyStates.silent)
     local triggerActive=Combat.KeyActive(TriggerKeyPicker,keyStates.trigger)
@@ -1643,7 +1648,7 @@ local function makeGradientRing()
     for i = 1, GRAD_FOV_SEGMENTS do
         if frames then
             local seg=Instance.new("Frame")
-            seg.AnchorPoint=Vector2.new(0,.5);seg.BorderSizePixel=0
+            seg.AnchorPoint=Vector2.new(.5,.5);seg.BorderSizePixel=0
             seg.BackgroundColor3=Color3.new(1,1,1);seg.BackgroundTransparency=0
             seg.ZIndex=2;seg.Visible=false;seg.Parent=gui
             segments[i]=seg
@@ -1687,7 +1692,8 @@ local function makeGradientRing()
             local p1=center+Vector2.new(math.cos(a1),math.sin(a1))*radius
             if self.frames then
                 local d=p1-p0
-                seg.Position=UDim2.fromOffset(p0.X,p0.Y)
+                local mid=(p0+p1)*.5
+                seg.Position=UDim2.fromOffset(mid.X,mid.Y)
                 seg.Size=UDim2.fromOffset(d.Magnitude+1,2)
                 seg.Rotation=math.deg(math.atan2(d.Y,d.X))
                 seg.BackgroundColor3=colour
@@ -2161,6 +2167,18 @@ do
     G.DamageText = true
     G.HeadDots = false
     G.ShowDead = false
+    G.Boxes3D = true
+    G.Speed = false
+    G.ShowTool = false
+    G.VisibleCheck = false
+    G.VisibleOnly = false
+    G.VisibleEvery = 1
+    G.Fade = false
+    G.FadeStart = 0.6
+    G.Radar = false
+    G.RadarRange = 150
+    G.RadarSize = 110
+    G.Rainbow = false
     -- The hub makes the player objects itself, so the lib's automatic players stay off.
     esp.Players.Enabled = false
     esp.Players.HideTeammates = false
@@ -2172,6 +2190,7 @@ do
     local espObjectOf, espNameOf = {}, {}
     local espVehicleService, espVehicleAt = nil, 0
     local cfgOf = {}
+    local espTextSize = 16
 
     local function forceScan()
         espForce = true
@@ -2222,6 +2241,10 @@ do
         arrowOpts:CreateDropdown({ Name = 'Shape', Options = { 'Arrow', 'Chevron', 'Dot' }, CurrentOption = 'Arrow', Flag = flag .. '_ashape', Callback = forceScan })
         arrowOpts:CreateDropdown({ Name = 'Placement', Options = { 'Edge', 'Ring' }, CurrentOption = 'Edge', Flag = flag .. '_aplace', Callback = forceScan })
         arrowOpts:CreateSlider({ Name = 'Size', Range = { 6, 30 }, Increment = 1, CurrentValue = 12, Flag = flag .. '_asize', Callback = forceScan })
+        arrowOpts:CreateSlider({ Name = 'Edge margin', Range = { 20, 160 }, Increment = 5, CurrentValue = 60, Flag = flag .. '_amargin', Callback = forceScan })
+        arrowOpts:CreateToggle({ Name = 'Outline', CurrentValue = true, Flag = flag .. '_aoutline', Callback = forceScan })
+        arrowOpts:CreateToggle({ Name = 'Fade with distance', CurrentValue = false, Flag = flag .. '_afade', Callback = forceScan })
+        arrowOpts:CreateToggle({ Name = 'Pulse when close', CurrentValue = false, Flag = flag .. '_apulse', Callback = forceScan })
 
         local look = sub:CreateGroupbox({ Name = 'Box and health', Side = 'Right' })
         local box = look:CreateToggle({ Name = 'Box', CurrentValue = spec.box, Flag = flag .. '_box', Callback = forceScan })
@@ -2229,6 +2252,7 @@ do
         boxOpts:CreateDropdown({ Name = 'Style', Options = { 'Full', 'Corner' }, CurrentOption = 'Full', Flag = flag .. '_boxstyle', Callback = forceScan })
         boxOpts:CreateSlider({ Name = 'Thickness', Range = { 1, 4 }, Increment = 1, CurrentValue = 1, Flag = flag .. '_boxthick', Callback = forceScan })
         boxOpts:CreateToggle({ Name = 'Filled', CurrentValue = false, Flag = flag .. '_boxfill', Callback = forceScan })
+        look:CreateDropdown({ Name = '3D box', Options = { 'Off', 'Full', 'Corner' }, CurrentOption = 'Off', Flag = flag .. '_box3d', Callback = forceScan })
         if spec.health then
             local hp = look:CreateToggle({ Name = 'Health bar', CurrentValue = true, Flag = flag .. '_hp', Callback = forceScan })
             local hpOpts = look:DependencyBox({ Depends = hp, Value = true })
@@ -2270,10 +2294,17 @@ do
                 end
             end
             print('[ESP actors] ' .. (#samples > 0 and table.concat(samples, ', ') or 'none'))
-            Library:Notify(string.format('actors %d | esp objects %d | move hooks %s | input %s | heal %s | enum %s | last error: %s | adapter %s | actor hp: %s',
+            -- why the movement features wait: the menu gate, and the movement module's own input gate
+            local blocked = 'n/a'
+            if type(mv.InputBlocked) == 'function' then
+                local okBlock, value = pcall(mv.InputBlocked)
+                blocked = okBlock and tostring(value) or 'error'
+            end
+            Library:Notify(string.format('actors %d | esp objects %d | move hooks %s | input %s | heal %s | enum %s | last error: %s | adapter %s | actor hp: %s | menu %s | blocked %s',
                 #(Combat.actors or {}), count, tostring(mv.installed == true), tostring(mv.inputService ~= nil),
                 tostring(mv.medicalInterface ~= nil), tostring(mv.heightStates ~= nil), tostring(lastError),
-                tostring(type(esp.Adapter) == 'table' and type(esp.Adapter.Health) == 'function'), #samples > 0 and table.concat(samples, ', ') or 'none'))
+                tostring(type(esp.Adapter) == 'table' and type(esp.Adapter.Health) == 'function'), #samples > 0 and table.concat(samples, ', ') or 'none',
+                tostring(Combat.MenuOpen()), blocked))
         end })
     end)
     if not okScanner then warn('[ESP scanner] ' .. tostring(errScanner)) end
@@ -2321,6 +2352,11 @@ do
             chams = read(f .. '_chams') == true,
             chFill = tonumber(read(f .. '_chfill')) or 0.65,
             chWall = read(f .. '_chwall') ~= false,
+            box3 = read(f .. '_box3d') or 'Off',
+            aMargin = tonumber(read(f .. '_amargin')) or 60,
+            aOutline = read(f .. '_aoutline') ~= false,
+            aFade = read(f .. '_afade') == true,
+            aPulse = read(f .. '_apulse') == true,
         }
     end
 
@@ -2408,6 +2444,7 @@ do
         local color = colourFor(want, cfg)
         s.Color = color
         s.MaxDistance = cfg.dist
+        s.TextSize = espTextSize
         -- An NPC or a zombie keeps its health on its actor, which the lib reads through ESP.Adapter.Health. A player has no actor.
         object.Actor = (want.kind == 'npc' or want.kind == 'zombie') and want.actor or nil
         local box = s.Box2D
@@ -2416,6 +2453,11 @@ do
         box.Style = cfg.boxStyle
         box.Thickness = cfg.boxThick
         box.Filled = cfg.boxFill
+        local box3 = s.Box3D
+        box3.Enabled = cfg.box3 ~= 'Off'
+        box3.Style = cfg.box3 == 'Corner' and 'Corner' or 'Full'
+        box3.Color = color
+        box3.Thickness = cfg.boxThick
         local bar = s.Health
         bar.Enabled = cfg.hp
         bar.Side = cfg.hpSide
@@ -2432,6 +2474,10 @@ do
         ar.Shape = cfg.aShape
         ar.Placement = cfg.aPlace
         ar.Size = cfg.aSize
+        ar.Margin = cfg.aMargin
+        ar.Outline = cfg.aOutline
+        ar.FadeByDistance = cfg.aFade
+        ar.Pulse = cfg.aPulse
         local sk = s.Skeleton
         sk.Enabled = cfg.skel
         sk.Color = color
@@ -2448,6 +2494,7 @@ do
     local function espSync()
         esp.Players.Enabled = false
         G.DamageText = true
+        espTextSize = tonumber(read('esp_textsize')) or 16
         for _, spec in ipairs(kinds) do
             cfgOf[spec.key] = readKind(spec)
         end
@@ -2525,6 +2572,28 @@ do
         text:CreateToggle({ Name = 'Text scales with the box', CurrentValue = true, Flag = 'esp_dyntext', Callback = function(on) G.DynamicText = on == true end })
         text:CreateToggle({ Name = 'Head dots, every kind', CurrentValue = false, Flag = 'esp_headdots', Callback = function(on) G.HeadDots = on == true end })
         text:CreateToggle({ Name = 'Health number', CurrentValue = false, Flag = 'esp_healthtext', Callback = function(on) G.HealthText = on == true end })
+        text:CreateToggle({ Name = 'Speed', CurrentValue = false, Flag = 'esp_speed', Callback = function(on) G.Speed = on == true end })
+        text:CreateToggle({ Name = 'Held item', CurrentValue = false, Flag = 'esp_showtool', Callback = function(on) G.ShowTool = on == true end })
+        text:CreateSlider({ Name = 'Text size', Range = { 10, 24 }, Increment = 1, CurrentValue = 16, Flag = 'esp_textsize' })
+
+        -- Wall check, only-visible and distance fade: the lib's own switches, applied to every object.
+        local vis = page:CreateGroupbox({ Name = 'Visibility', Side = 'Right' })
+        local wall = vis:CreateToggle({ Name = 'Wall check', CurrentValue = false, Flag = 'esp_wallcheck', Callback = function(on) G.VisibleCheck = on == true end })
+        vis:CreateColorPicker({ Name = 'Visible colour', Color = Color3.fromRGB(90, 255, 120), Flag = 'esp_vis_color', Callback = function(c) G.VisibleColor = c end })
+        vis:CreateColorPicker({ Name = 'Hidden colour', Color = Color3.fromRGB(255, 80, 80), Flag = 'esp_hid_color', Callback = function(c) G.HiddenColor = c end })
+        vis:CreateToggle({ Name = 'Only visible', CurrentValue = false, Flag = 'esp_visonly', Callback = function(on) G.VisibleOnly = on == true end })
+        vis:CreateSlider({ Name = 'Check every', Range = { 1, 10 }, Increment = 1, CurrentValue = 1, Suffix = ' frames', Flag = 'esp_visevery', Callback = function(v) G.VisibleEvery = math.max(tonumber(v) or 1, 1) end })
+        local fade = vis:CreateToggle({ Name = 'Distance fade', CurrentValue = false, Flag = 'esp_fade', Callback = function(on) G.Fade = on == true end })
+        local fadeOpts = vis:DependencyBox({ Depends = fade, Value = true })
+        fadeOpts:CreateSlider({ Name = 'Fade start', Range = { 0.1, 1 }, Increment = 0.05, CurrentValue = 0.6, Flag = 'esp_fadestart', Callback = function(v) G.FadeStart = tonumber(v) or 0.6 end })
+
+        -- The radar sits in a corner and turns with the view; rainbow recolours every kind.
+        local overlay = page:CreateGroupbox({ Name = 'Overlay', Side = 'Right' })
+        local radar = overlay:CreateToggle({ Name = 'Radar', CurrentValue = false, Flag = 'esp_radar', Callback = function(on) G.Radar = on == true end })
+        local radarOpts = overlay:DependencyBox({ Depends = radar, Value = true })
+        radarOpts:CreateSlider({ Name = 'Radar range', Range = { 50, 600 }, Increment = 10, CurrentValue = 150, Suffix = ' studs', Flag = 'esp_radarrange', Callback = function(v) G.RadarRange = tonumber(v) or 150 end })
+        radarOpts:CreateSlider({ Name = 'Radar size', Range = { 80, 220 }, Increment = 10, CurrentValue = 110, Suffix = ' px', Flag = 'esp_radarsize', Callback = function(v) G.RadarSize = tonumber(v) or 110 end })
+        overlay:CreateToggle({ Name = 'Rainbow colours', CurrentValue = false, Flag = 'esp_rainbow', Callback = function(on) G.Rainbow = on == true end })
 
         -- Night vision: one ColorCorrectionEffect in Lighting, with the look of the chosen preset.
         local nvEffect, nvActive, nvMode = nil, false, 'Night Vision'
@@ -2842,13 +2911,13 @@ do
     end
     function M.InputBlocked()
         local input=M.inputService
-        return HawkWindow.Open or Library:IsTyping()
+        return Combat.MenuOpen() or Library:IsTyping()
             or not input or input.PauseOpen or input.InventoryOpen or input.RadialOpen
     end
     -- The menus that block the actions: the window, typing, and the game's pause, inventory and radial menus.
     function M.MenusBlocked()
         local input=M.inputService
-        if HawkWindow.Open or Library:IsTyping() then return true end
+        if Combat.MenuOpen() or Library:IsTyping() then return true end
         if input==nil then return false end
         return input.PauseOpen==true or input.InventoryOpen==true or input.RadialOpen==true
     end
