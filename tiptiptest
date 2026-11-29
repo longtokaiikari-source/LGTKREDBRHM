@@ -2262,9 +2262,18 @@ do
             local count = 0
             for _ in pairs(espObjectOf) do count = count + 1 end
             local lastError = mv.healError or mv.bunnyError or mv.sprintInputError or mv.fallError or 'none'
-            Library:Notify(string.format('actors %d | esp objects %d | move hooks %s | input %s | heal %s | enum %s | last error: %s',
+            -- the game's health for up to three NPCs or zombies, read from their actors (applyStyle sets object.Actor)
+            local samples = {}
+            for _, object in pairs(espObjectOf) do
+                if object.Actor and #samples < 3 then
+                    samples[#samples + 1] = tostring(object.CurrentSettings.Name) .. ' ' .. tostring(object.Actor.Health)
+                end
+            end
+            print('[ESP actors] ' .. (#samples > 0 and table.concat(samples, ', ') or 'none'))
+            Library:Notify(string.format('actors %d | esp objects %d | move hooks %s | input %s | heal %s | enum %s | last error: %s | adapter %s | actor hp: %s',
                 #(Combat.actors or {}), count, tostring(mv.installed == true), tostring(mv.inputService ~= nil),
-                tostring(mv.medicalInterface ~= nil), tostring(mv.heightStates ~= nil), tostring(lastError)))
+                tostring(mv.medicalInterface ~= nil), tostring(mv.heightStates ~= nil), tostring(lastError),
+                tostring(type(esp.Adapter) == 'table' and type(esp.Adapter.Health) == 'function'), #samples > 0 and table.concat(samples, ', ') or 'none'))
         end })
     end)
     if not okScanner then warn('[ESP scanner] ' .. tostring(errScanner)) end
