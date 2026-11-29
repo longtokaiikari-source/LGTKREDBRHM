@@ -491,8 +491,9 @@ do
     local WindowMethods = {}
     WindowMethods.__index = WindowMethods
 
-    function WindowMethods:AddTab(name)
-        return wrap(self.Hawk:Tab({ Name = name }))
+    -- Icon and Desc are the Hawk tab options: the sidebar icon and the line under the name.
+    function WindowMethods:AddTab(name, icon, desc)
+        return wrap(self.Hawk:Tab({ Name = name, Icon = icon, Desc = desc }))
     end
 
     function Library:Wrap(hawkWindow)
@@ -559,18 +560,20 @@ end
 HawkWindow = HawkLib:CreateWindow({
     Name = 'Tokaihub | BRM5 Gen2 v1.4.4b Mobile',
     Size = UDim2.fromOffset(568, 660),
+    ToggleButton = { Platform = 'Both', Icon = 'layout-grid' },
+    Backdrop = { Weather = 'None', Tint = 0.45 },
 })
 local Window = Library:Wrap(HawkWindow)
 HawkWindow:SetWatermark({ Text = 'Tokaihub', FPS = true, Ping = true })
 
 
 local Tabs = {
-    Main = Window:AddTab('Main'),
-    Ragebot = Window:AddTab('Ragebot'),
-    Visuals = Window:AddTab('Visuals'),
-    Movement = Window:AddTab('Movement'),
-    Mods = Window:AddTab('Mods'),
-    ['UI Settings'] = Window:AddTab('UI Settings'),
+    Main = Window:AddTab('Main', 'crosshair', 'Silent aim, aim lock, triggerbot'),
+    Ragebot = Window:AddTab('Ragebot', 'zap', 'Automatic fire and target checks'),
+    Visuals = Window:AddTab('Visuals', 'users', 'ESP, chams, radar and night vision'),
+    Movement = Window:AddTab('Movement', 'activity', 'Speed, fly, sprint and bunny hop'),
+    Mods = Window:AddTab('Mods', 'layout-grid', 'Gun, melee, vehicle and turret mods'),
+    ['UI Settings'] = Window:AddTab('UI Settings', 'settings', 'Menu, configs and themes'),
 }
 
 -- Hawk tabs with subtabs only take groupboxes inside those subtabs, so every feature group lives in one.
@@ -2236,6 +2239,7 @@ do
         tracerOpts:CreateDropdown({ Name = 'From', Options = { 'Bottom', 'Center', 'Top', 'Mouse' }, CurrentOption = 'Bottom', Flag = flag .. '_tfrom', Callback = forceScan })
         tracerOpts:CreateDropdown({ Name = 'To', Options = { 'Feet', 'Center', 'Head' }, CurrentOption = 'Feet', Flag = flag .. '_tto', Callback = forceScan })
         tracerOpts:CreateSlider({ Name = 'Thickness', Range = { 1, 4 }, Increment = 1, CurrentValue = 2, Flag = flag .. '_tthick', Callback = forceScan })
+        tracerOpts:CreateSlider({ Name = 'Transparency', Range = { 0, 1 }, Increment = 0.05, CurrentValue = 0, Flag = flag .. '_ttrans', Callback = forceScan })
         local arrow = lines:CreateToggle({ Name = 'Off-screen arrow', CurrentValue = spec.arrow, Flag = flag .. '_arrow', Callback = forceScan })
         local arrowOpts = lines:DependencyBox({ Depends = arrow, Value = true })
         arrowOpts:CreateDropdown({ Name = 'Shape', Options = { 'Arrow', 'Chevron', 'Dot' }, CurrentOption = 'Arrow', Flag = flag .. '_ashape', Callback = forceScan })
@@ -2249,10 +2253,13 @@ do
         local look = sub:CreateGroupbox({ Name = 'Box and health', Side = 'Right' })
         local box = look:CreateToggle({ Name = 'Box', CurrentValue = spec.box, Flag = flag .. '_box', Callback = forceScan })
         local boxOpts = look:DependencyBox({ Depends = box, Value = true })
+        -- One Box switch. The type picks the 2D or the 3D box; the style, thickness and transparency serve both.
+        local boxType = boxOpts:CreateDropdown({ Name = 'Type', Options = { '2D', '3D' }, CurrentOption = '2D', Flag = flag .. '_boxtype', Callback = forceScan })
         boxOpts:CreateDropdown({ Name = 'Style', Options = { 'Full', 'Corner' }, CurrentOption = 'Full', Flag = flag .. '_boxstyle', Callback = forceScan })
         boxOpts:CreateSlider({ Name = 'Thickness', Range = { 1, 4 }, Increment = 1, CurrentValue = 1, Flag = flag .. '_boxthick', Callback = forceScan })
-        boxOpts:CreateToggle({ Name = 'Filled', CurrentValue = false, Flag = flag .. '_boxfill', Callback = forceScan })
-        look:CreateDropdown({ Name = '3D box', Options = { 'Off', 'Full', 'Corner' }, CurrentOption = 'Off', Flag = flag .. '_box3d', Callback = forceScan })
+        boxOpts:CreateSlider({ Name = 'Transparency', Range = { 0, 1 }, Increment = 0.05, CurrentValue = 0, Flag = flag .. '_boxtrans', Callback = forceScan })
+        local flat = boxOpts:DependencyBox({ Depends = boxType, Value = '2D' })
+        flat:CreateToggle({ Name = 'Filled', CurrentValue = false, Flag = flag .. '_boxfill', Callback = forceScan })
         if spec.health then
             local hp = look:CreateToggle({ Name = 'Health bar', CurrentValue = true, Flag = flag .. '_hp', Callback = forceScan })
             local hpOpts = look:DependencyBox({ Depends = hp, Value = true })
@@ -2263,11 +2270,15 @@ do
 
         local chamsBox = sub:CreateGroupbox({ Name = 'Chams and skeleton', Side = 'Right' })
         if spec.skeleton then
-            chamsBox:CreateToggle({ Name = 'Skeleton', CurrentValue = false, Flag = flag .. '_skel', Callback = forceScan })
+            local skel = chamsBox:CreateToggle({ Name = 'Skeleton', CurrentValue = false, Flag = flag .. '_skel', Callback = forceScan })
+            local skelOpts = chamsBox:DependencyBox({ Depends = skel, Value = true })
+            skelOpts:CreateSlider({ Name = 'Line thickness', Range = { 1, 4 }, Increment = 1, CurrentValue = 1, Flag = flag .. '_skthick', Callback = forceScan })
+            skelOpts:CreateSlider({ Name = 'Transparency', Range = { 0, 1 }, Increment = 0.05, CurrentValue = 0, Flag = flag .. '_sktrans', Callback = forceScan })
         end
         local chams = chamsBox:CreateToggle({ Name = 'Chams', CurrentValue = spec.chams, Flag = flag .. '_chams', Callback = forceScan })
         local chamsOpts = chamsBox:DependencyBox({ Depends = chams, Value = true })
         chamsOpts:CreateSlider({ Name = 'Fill transparency', Range = { 0, 1 }, Increment = 0.05, CurrentValue = 0.65, Flag = flag .. '_chfill', Callback = forceScan })
+        chamsOpts:CreateToggle({ Name = 'Outline', CurrentValue = true, Flag = flag .. '_choutline', Callback = forceScan })
         chamsOpts:CreateToggle({ Name = 'Through walls', CurrentValue = true, Flag = flag .. '_chwall', Callback = forceScan })
     end
 
@@ -2352,7 +2363,12 @@ do
             chams = read(f .. '_chams') == true,
             chFill = tonumber(read(f .. '_chfill')) or 0.65,
             chWall = read(f .. '_chwall') ~= false,
-            box3 = read(f .. '_box3d') or 'Off',
+            boxType = read(f .. '_boxtype') or '2D',
+            boxTrans = tonumber(read(f .. '_boxtrans')) or 0,
+            tTrans = tonumber(read(f .. '_ttrans')) or 0,
+            skThick = tonumber(read(f .. '_skthick')) or 1,
+            skTrans = tonumber(read(f .. '_sktrans')) or 0,
+            chOutline = read(f .. '_choutline') ~= false,
             aMargin = tonumber(read(f .. '_amargin')) or 60,
             aOutline = read(f .. '_aoutline') ~= false,
             aFade = read(f .. '_afade') == true,
@@ -2447,17 +2463,21 @@ do
         s.TextSize = espTextSize
         -- An NPC or a zombie keeps its health on its actor, which the lib reads through ESP.Adapter.Health. A player has no actor.
         object.Actor = (want.kind == 'npc' or want.kind == 'zombie') and want.actor or nil
+        -- One Box switch: the type picks the 2D or the 3D box, so only one of the two draws.
+        local is3D = cfg.boxType == '3D'
         local box = s.Box2D
-        box.Enabled = cfg.box
+        box.Enabled = cfg.box and not is3D
         box.Color = color
         box.Style = cfg.boxStyle
         box.Thickness = cfg.boxThick
+        box.Transparency = cfg.boxTrans
         box.Filled = cfg.boxFill
         local box3 = s.Box3D
-        box3.Enabled = cfg.box3 ~= 'Off'
-        box3.Style = cfg.box3 == 'Corner' and 'Corner' or 'Full'
+        box3.Enabled = cfg.box and is3D
+        box3.Style = cfg.boxStyle
         box3.Color = color
         box3.Thickness = cfg.boxThick
+        box3.Transparency = cfg.boxTrans
         local bar = s.Health
         bar.Enabled = cfg.hp
         bar.Side = cfg.hpSide
@@ -2468,6 +2488,7 @@ do
         tr.From = cfg.tFrom
         tr.To = cfg.tTo
         tr.Thickness = cfg.tThick
+        tr.Transparency = cfg.tTrans
         local ar = s.Arrow
         ar.Enabled = cfg.arrow
         ar.Color = color
@@ -2481,10 +2502,12 @@ do
         local sk = s.Skeleton
         sk.Enabled = cfg.skel
         sk.Color = color
+        sk.Thickness = cfg.skThick
+        sk.Transparency = cfg.skTrans
         s.FillColor = color
         s.OutlineColor = color
         s.FillTransparency = cfg.chams and cfg.chFill or 1
-        s.OutlineTransparency = cfg.chams and 0 or 1
+        s.OutlineTransparency = cfg.chams and cfg.chOutline and 0 or 1
         s.HighlightDepth = cfg.chWall and 'Through walls' or 'Behind walls'
         -- The damage numbers are a component of the object, so the kind's switch is that component's visibility.
         local damage = object.Components and object.Components.Damage
@@ -3774,7 +3797,7 @@ do
     local V: {[string]: any}={Speed=false,SpeedValue=80,Stability=false,FastStart=false,Fly=false,FlySpeed=60,Noclip=false,Bounce=false,bounceStates=setmetatable({},{__mode="k"}),keyState={}}
     local T={RPM=false,RPMValue=900,NoSpread=false,NoRecoil=false,Rotation360=false}
     local LP: {[string]: any}={Instant=false}
-    local A: {[string]: any}={Headshot=false,FastSwing=false,SwingSpeed=2,Reach=false,Distance=8}
+    local A: {[string]: any}={Headshot=false,FastSwing=false,SwingSpeed=2,Reach=false,Distance=8,Aura=false,Targets={Zombies=true,NPCs=true,Players=true},keyState={},nextSwing=0,nextTargetScan=0}
     Combat.Extensions=X;Combat.Vehicle=V;Combat.Turret=T;Combat.Melee=A
     Gun.RPM=false;Gun.RPMValue=900
     Gun.NoCameraShake=false;Gun.SightZoom=false;Gun.Zoom=2;Gun.NoEquipDelay=false;Gun.Debug=false
@@ -3844,6 +3867,15 @@ do
     toggle(lockSec,"Instant Lockpick",LP,"Instant","interact_instant_lockpick")
     toggle(ml,"Extended Reach",A,"Reach","melee_extended_reach")
     slider(ml,"Reach Distance",A,"Distance","melee_reach_distance",0,20,8,.5," studs")
+    toggle(mr,"Melee Aura",A,"Aura","melee_kill_aura")
+    A.key=mr:AddKeyPicker({Text="Kill Aura Key",Flag="melee_aura_key",Default="None",Mode="Toggle",Callback=function() end})
+    mr:AddDropdown({Text="Targets",Flag="melee_aura_targets",Options={"Zombie","NPC","Player"},Default={"Zombie","NPC","Player"},Multi=true,
+        Callback=function(values)
+            local selected={};local map={Zombie="Zombies",NPC="NPCs",Player="Players"}
+            if type(values)=="string" then values={values} end
+            for k,v in pairs(values or {}) do local name=type(k)=="number" and v or (v and k);if map[name] then selected[map[name]]=true end end
+            A.Targets=selected
+        end})
 
     -- Net link: remote lookup and payload encoding used by the lockpick instant-complete path.
     local NetLink = { _net = nil, _remote = nil, _netRetry = 0 }
@@ -4226,6 +4258,7 @@ do
             return original(ctrl,...)
         end end)
     end
+    installers.MeleeInventory=function(c) A.class=c end
     installers.LockPickController=function(c)
         local originalNew=c.new
         c.new=function(...)
@@ -4305,10 +4338,75 @@ do
             return r
         end
     end
+    local meleeRay=RaycastParams.new()
+    meleeRay.FilterType=Enum.RaycastFilterType.Exclude
+    meleeRay.IgnoreWater=false
+    meleeRay.CollisionGroup="9"
+    function A.Range(weapon)
+        return A.Reach and A.Distance or (weapon and weapon._distance or 0)
+    end
+    function A.Allowed(target,me)
+        local kind=Combat.Kind(target)
+        return target~=me and kind and A.Targets[kind] and Combat.IsAlive(target)
+            and target.Character and target.Character.Parent
+            and not (kind=="Players" and Combat.IsTeammate(target))
+    end
+    function A.SelectTarget(me,weapon)
+        if not me or not me.CFrame then return nil end
+        local range=A.Range(weapon)
+        if range<=0 then return nil end
+        local origin=me.CFrame:PointToWorldSpace(Vector3.new(0,2.5,0))
+        local camera=workspace.CurrentCamera
+        local excluded={}
+        if me.Character then excluded[#excluded+1]=me.Character end
+        if camera then excluded[#excluded+1]=camera end
+        meleeRay.FilterDescendantsInstances=excluded
+        local replica=me._inventory and me._inventory[me._equipped]
+        local params=replica and replica._params or meleeRay
+        local service=Combat.Service()
+        local replicator=service and service.Replicator
+        local best,bestPart,nearest=nil,nil,range
+        -- Read the actor registry directly so melee works without any firearm feature enabled.
+        local function consider(target,part)
+            if not part or not part.Parent then return end
+            local delta=Combat.PartPosition(target,part)-origin
+            local distance=delta.Magnitude
+            if distance>.001 and distance<=nearest then
+                local hit=workspace:Raycast(origin,delta,params)
+                local visible=not hit or hit.Instance:IsDescendantOf(target.Character)
+                if not visible and type(replicator.GetFromBodyPart)=="function" then
+                    local uid=replicator:GetFromBodyPart(hit.Instance)
+                    visible=uid==target.UID
+                end
+                if visible then best=target;bestPart=part;nearest=distance end
+            end
+        end
+        for _,target in pairs(replicator and replicator.Actors or {}) do
+            if A.Allowed(target,me) then
+                local character=target.Character
+                consider(target,target.Parts and target.Parts.Head)
+                consider(target,character and (character:FindFirstChild("UpperTorso") or character:FindFirstChild("Torso")))
+                consider(target,character and character:FindFirstChild("HumanoidRootPart"))
+            end
+        end
+        return best,bestPart
+    end
     installers.MeleeInventoryReplicator=function(c)
         Gun.Hook(c,"Impact",function(original) return function(self,direction,...)
+            if self._actor==actor() and A.auraActive then
+                -- Recheck after the swing delay: targets can move, die or become occluded.
+                local weapon=Combat.Weapon()
+                if not weapon or weapon._firearm or X.meleeWeapon~=weapon then return end
+                A.targetActor,A.target=A.SelectTarget(self._actor,weapon)
+                if not A.target then return end
+                local origin=self._actor.CFrame:PointToWorldSpace(Vector3.new(0,2.5,0))
+                direction=Combat.PartPosition(A.targetActor,A.target)-origin
+                local range=A.Range(weapon)
+                if direction.Magnitude>range then return end
+            end
             if self._actor==actor() and A.Reach and typeof(direction)=="Vector3" and direction.Magnitude>A.Distance then direction=direction.Unit*A.Distance end
             local r=table.pack(original(self,direction,...))
+            if self._actor==actor() and A.auraActive then A.lastImpactUID=r[2];A.lastImpactAt=os.clock() end
             if self._actor==actor() and A.Headshot and r[2] then r[3]="Head" end
             return table.unpack(r,1,r.n)
         end end)
@@ -4431,10 +4529,11 @@ do
             for name in pairs(installers) do if not X.classes[name] then X.modulesResolved=false;break end end
         end
         V.flyActive=V.Fly and Combat.KeyActive(V.key,V.keyState)
+        A.auraActive=A.Aura and Combat.KeyActive(A.key,A.keyState)
         local me=actor();local w=Combat.Weapon()
         if X.meleeWeapon~=w then
             if X.meleeWeapon then restore(X.meleeWeapon);if X.autoSwing then X.meleeWeapon._swinging=false end end
-            X.meleeWeapon=w;X.autoSwing=false
+            X.meleeWeapon=w;X.autoSwing=false;A.target=nil;A.targetActor=nil;A.nextTargetScan=0
         end
         if w and not w._firearm and type(w._distance)=="number" then
             field(w,"_distance",A.Reach,A.Distance)
@@ -4450,7 +4549,25 @@ do
                 field(w,"_timer",false)
                 field(w,"_delay",false)
             end
-        end
+            if A.auraActive and A.class and me and not me.Locked and not me.Sprinting then
+                if os.clock()>=A.nextTargetScan then
+                    A.nextTargetScan=os.clock()+.05
+                    A.targetActor,A.target=A.SelectTarget(me,w)
+                end
+                if A.targetActor and not A.Allowed(A.targetActor,me) then A.target=nil;A.targetActor=nil end
+            else A.target=nil;A.targetActor=nil;A.nextTargetScan=0 end
+            if A.target and not w._looping and not A.swingPending and os.clock()>=A.nextSwing then
+                A.nextSwing=os.clock()+math.max(w._timer or .5,.1);X.autoSwing=true
+                A.swingPending=true
+                task.spawn(function()
+                    local ok,err=pcall(function()
+                        if X.active and A.auraActive and A.target and Combat.Weapon()==w then A.class._use(w,true) end
+                    end)
+                    A.swingPending=false
+                    if not ok then X.error=tostring(err);w._swinging=false;w._looping=false end
+                end)
+            elseif not A.target and X.autoSwing then w._swinging=false;X.autoSwing=false end
+        else A.target=nil;A.targetActor=nil end
         if Gun.Debug then
             if not X.hud then
                 local gui=Instance.new("ScreenGui");gui.Name="LeanGunDebug";gui.ResetOnSpawn=false;gui.Parent=AimLocalPlayer:WaitForChild("PlayerGui")
