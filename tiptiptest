@@ -2185,6 +2185,8 @@ do
     local espObjectOf, espNameOf = {}, {}
     local espVehicleService, espVehicleAt = nil, 0
     local cfgOf = {}
+    -- The 3D preview of each ESP page: the lib's viewport with an ESP object attached, styled from its page on each scan.
+    local previews = {}
 
     local function forceScan()
         espForce = true
@@ -2213,6 +2215,16 @@ do
     local function buildPage(spec)
         local flag = 'esp_' .. spec.key
         local sub = tab:CreateSubTab({ Name = spec.title })
+
+        -- The 3D preview: the lib's viewport with this page's ESP drawn over a model. The model is the built-in avatar.
+        local shot = sub:CreateGroupbox({ Name = 'Preview', Side = 'Right' })
+        local view = shot:CreateViewport({ Name = spec.title, Desc = 'The ESP of this page, on a model', Model = 'Avatar', Height = 200, SpinSpeed = 20 })
+        local okView, attach = pcall(function() return esp:AttachPreview(view) end)
+        if okView then
+            previews[#previews + 1] = { spec = spec, attach = attach }
+        else
+            warn('[ESP preview ' .. spec.title .. '] ' .. tostring(attach))
+        end
 
         local main = sub:CreateGroupbox({ Name = spec.title, Side = 'Left' })
         main:CreateToggle({ Name = 'Enabled', CurrentValue = spec.on, Flag = flag .. '_on', Callback = forceScan })
@@ -2797,6 +2809,27 @@ do
         end
     end
 
+    -- The previews follow their page on every scan: the name, the look and the visibility. They are drawn only while the
+    -- menu is open, so a closed menu costs nothing.
+    local previewNames = { player = 'Player', npc = 'NPC', zombie = 'Zombie', corpse = 'Corpse' }
+    local function previewSync()
+        local open = Combat.MenuOpen() == true
+        for _, item in ipairs(previews) do
+            local object = item.attach and item.attach.Object
+            if object ~= item.object then
+                item.object = object
+                if object and not object.Deleted then
+                    hookObject(object)
+                end
+            end
+            if object and not object.Deleted and cfgOf[item.spec.key] then
+                object.CurrentSettings.Name = previewNames[item.spec.key] or item.spec.title
+                object.CurrentSettings.Visible = open
+                applyStyle(object, { kind = item.spec.key, name = item.spec.title, alive = true, ally = false })
+            end
+        end
+    end
+
     task.spawn(function()
         while not Library.Unloaded do
             local now = os.clock()
@@ -2804,6 +2837,7 @@ do
                 espForce = false
                 espNextScan = now + (tonumber(read('esp_obj_scan')) or 0.2)
                 local ok, err = pcall(espSync)
+                pcall(previewSync)
                 if not ok and not espScanWarned then
                     espScanWarned = true
                     warn('[ESP objects] ' .. tostring(err))
@@ -4347,6 +4381,12 @@ do
         AllowNull = true,
     })
 
+    vtpGroup:AddInput("tp_coord_name", {
+        Text        = "Coordinate Name",
+        Default     = "",
+        Placeholder = "name it, or leave empty",
+    })
+
     vtpGroup:AddButton("Get Coordinates", function()
         local controller = GetActiveVehicleController()
         if not controller or not controller._vehicle then
@@ -4354,16 +4394,23 @@ do
             return
         end
         local cf = controller._vehicle.CFrame
-        local idx = 1
-        while vtel_coords["Coord "..idx] do idx = idx + 1 end
-        local name = "Coord "..idx
+        -- A typed name is kept as it is, trimmed and 32 characters at most. An empty name gets the next "Coord N".
+        local typed = tostring(Options["tp_coord_name"] and Options["tp_coord_name"].Value or ""):match("^%s*(.-)%s*$"):sub(1, 32)
+        local name = typed
+        if name == "" then
+            local idx = 1
+            while vtel_coords["Coord "..idx] do idx = idx + 1 end
+            name = "Coord "..idx
+        end
+        local replaced = vtel_coords[name] ~= nil
         local x,y,z,r00,r01,r02,r10,r11,r12,r20,r21,r22 = cf:GetComponents()
         vtel_coords[name] = {x,y,z,r00,r01,r02,r10,r11,r12,r20,r21,r22}
         vtel_save()
         local names = vtel_names()
         Options["tp_saved_coords"]:SetValues(names)
         Options["tp_saved_coords"]:SetValue(name)
-        Library:Notify("Saved: "..name, 3)
+        if Options["tp_coord_name"] then Options["tp_coord_name"]:SetValue("") end
+        Library:Notify((replaced and "Replaced: " or "Saved: ")..name, 3)
     end)
 
     vtpGroup:AddButton("Teleport", function()
