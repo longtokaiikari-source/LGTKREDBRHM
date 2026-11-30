@@ -14,6 +14,9 @@ do
         pcall(function() previousWindow:Destroy() end)
     end
     HawkLib = assert(loadstring(game:HttpGet(HawkSourceUrl), 'HawkTokaiLib.luau'))()
+    -- The config addon: the Configs group, the Overlays and Font groups beside it, and the autoload. Loaded right after the library.
+    local HawkConfigUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/main/addons/Config.luau'
+    assert(loadstring(game:HttpGet(HawkConfigUrl), 'HawkConfig.luau'))()(HawkLib)
     -- The ESP module takes the library and returns its ESP table. It is built onto the window in the Visuals block.
     local HawkEspUrl = 'https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/main/ESP.luau'
     Library.ESP = assert(loadstring(game:HttpGet(HawkEspUrl), 'HawkESP.luau'))()(HawkLib)
@@ -604,13 +607,13 @@ local Silent = {
     LockKey="Q",               -- Manual mode key
     LockRadius=140,            -- Manual mode search radius (px)
     DynamicHysteresis=24,      -- Dynamic switch threshold (px)
-    AimSmooth=false,           -- Smooth aim enabled
+    AimSmooth=true,           -- Smooth aim enabled
     AimSmoothFactor=7,         -- Smooth factor (1-15)
     AimDeadzone=2,             -- Min px to move per frame
     AimMaxStep=28,             -- Max px to move per frame
     CameraFallback=true,       -- Camera CFrame fallback when mousemoverel unavail
     ReacquireOnAim=true,       -- Reacquire target when RMB pressed
-    ShowTargetDot=false,       -- Show dot on locked target
+    ShowTargetDot=true,       -- Show dot on locked target
     TargetRefreshRate=0.12,    -- Rescan interval (seconds)
     TriggerHoldOnly=false,     -- Triggerbot only fires while RMB held
 }
@@ -621,8 +624,8 @@ local TriggerBotSettings = {
 local Rage = {
     Enabled=false,Targets={NPCs=true,Zombies=true,Players=true},HitPart="Head",
     Hitscan=true,TeamCheck=true,VisibleCheck=true,GlassCheck=false,FullCircle=true,
-    DistanceCheck=true,MaxDistance=1000,FOVEnabled=false,AutoPrediction=true,BulletDropCompensation=true,
-    BurstSize=1,LockUntilDead=false,FOV=360,ShowFOV=false,
+    DistanceCheck=true,MaxDistance=1000,FOVEnabled=true,AutoPrediction=true,BulletDropCompensation=true,
+    BurstSize=1,LockUntilDead=false,FOV=250,ShowFOV=true,
 }
 local Combat: {[string]: any} = {
     Silent=Silent,Trigger=TriggerBotSettings,Rage=Rage,active=true,actors={},samples={},parts={},
@@ -992,11 +995,7 @@ function Combat.FindTarget(settings,camera,mouse,sticky)
     Combat.Sync()
     camera=camera or workspace.CurrentCamera;mouse=mouse or Combat.FovCenter(camera)
     local origin=Combat.Origin(camera)
-    local camCF=camera.CFrame
-    local camPos,camLook=camCF.Position,camCF.LookVector
     local isRage=settings==Rage
-    local fovDeg=isRage and (settings.FOV or 360) or 360
-    local cosLimit=math.cos(math.rad(fovDeg*.5))
     local now=os.clock()
     local ignored=isRage and not settings.LockUntilDead and Combat.rageIgnored or nil
     Combat.rayBudget=Combat.RAY_BUDGET
@@ -1007,12 +1006,8 @@ function Combat.FindTarget(settings,camera,mouse,sticky)
         local sp,on=camera:WorldToViewportPoint(point)
         if not settings.FullCircle and not on then return nil end
         local d=settings.FullCircle and (point-origin).Magnitude or (Vector2.new(sp.X,sp.Y)-mouse).Magnitude
-        if settings.FOVEnabled and d>settings.FOV then return nil end
-        if isRage and fovDeg<360 then
-            local off=point-camPos
-            local mag=off.Magnitude
-            if mag>.01 and off:Dot(camLook)/mag<cosLimit then return nil end
-        end
+        -- The FOV is a screen radius around the reference point, whatever the distance mode.
+        if settings.FOVEnabled and (not on or (Vector2.new(sp.X,sp.Y)-mouse).Magnitude>settings.FOV) then return nil end
         return {actor=a,part=part,position=point,distance=d}
     end
     -- Hitscan fallback parts: the nearest few other bones, never the whole rig.
@@ -1255,9 +1250,7 @@ function Combat.RageStep(now)
         end
         if ok then
             local point=Combat.PartPosition(a,part)
-            local off=point-AimCamera.CFrame.Position
-            local fov=Rage.FOV or 360
-            if fov<360 and off.Magnitude>.01 and off:Dot(AimCamera.CFrame.LookVector)/off.Magnitude<math.cos(math.rad(fov*.5)) then ok=false end
+            if Rage.FOVEnabled and not Combat.InFOV(point,Rage.FOV) then ok=false end
             if ok and Rage.VisibleCheck~=false then
                 local v=Combat.VisibleCached(a,part,point,AimCamera,Rage.GlassCheck)
                 ok=v
@@ -1449,9 +1442,9 @@ function Combat.SmoothStep(worldPos, camera, dt)
     local maxStep = tonumber(Silent.AimMaxStep) or 28
     dx = math.clamp(dx, -maxStep, maxStep)
     dy = math.clamp(dy, -maxStep, maxStep)
-    if Silent.CameraFallback and not pcall(function()
+    if not pcall(function()
         mousemoverel(dx, dy)
-    end) then
+    end) and Silent.CameraFallback then
         local lookCF = CFrame.lookAt(cam.CFrame.Position, Combat.smoothTarget, Vector3.yAxis)
         cam.CFrame = cam.CFrame:Lerp(lookCF, 0.15)
     end
@@ -1766,21 +1759,18 @@ table.insert(Combat.connections, AimRunService.RenderStepped:Connect(function(dt
     end
 end))
 
--- Ragebot cone: a circle at the screen centre with the rage FOV angle as its radius (hidden at 360).
+-- Ragebot FOV: a screen circle around the reference point the scan uses, radius in pixels like Silent.
 local RageFOVCircle=Combat.Circle()
 table.insert(Combat.drawings,RageFOVCircle)
 RageFOVCircle.Thickness=1;RageFOVCircle.NumSides=64;RageFOVCircle.Filled=false;RageFOVCircle.Transparency=1
 RageFOVCircle.Color=Color3.fromRGB(255,60,60);RageFOVCircle.Visible=false
 table.insert(Combat.connections, AimRunService.RenderStepped:Connect(function()
     local cam=workspace.CurrentCamera
-    local fov=Rage.FOV or 360
-    local show=Combat.active and Rage.Enabled and Rage.ShowFOV and fov<360 and cam~=nil
+    local show=Combat.active and Rage.Enabled and Rage.ShowFOV and Rage.FOVEnabled and cam~=nil
     RageFOVCircle.Visible=show and true or false
     if show then
-        local vp=cam.ViewportSize
-        -- Vertical FOV: pixel radius = (H/2) * tan(angle/2) / tan(vfov/2).
-        RageFOVCircle.Position=vp*.5
-        RageFOVCircle.Radius=(vp.Y*.5)*math.tan(math.rad(fov*.5))/math.tan(math.rad(cam.FieldOfView*.5))
+        RageFOVCircle.Position=Combat.FovCenter(cam)
+        RageFOVCircle.Radius=tonumber(Rage.FOV) or 250
     end
 end))
 -- Triggerbot prefilter: an actor whose centre is more than 9 studs off the ray cannot have a part on it.
@@ -1973,7 +1963,8 @@ RageGroup:AddDropdown('rage_hitpart', {
 addTargets(RageGroup, 'rage_targets', Rage)
 addToggle(RageGroup, 'rage_lockdead', 'Lock Until Dead', Rage, 'LockUntilDead')
 addSlider(RageGroup, 'rage_burst', 'Burst Size', Rage, 'BurstSize', 1, 10, 0, ' shots')
-addSlider(RageGroup, 'rage_fov', 'FOV', Rage, 'FOV', 10, 360, 0, ' deg')
+addSlider(RageGroup, 'rage_fov', 'FOV Radius', Rage, 'FOV', 10, 500, 0, 'px')
+addToggle(RageGroup, 'rage_fov_enabled', 'FOV Check', Rage, 'FOVEnabled')
 addToggle(RageGroup, 'rage_showfov', 'Show FOV', Rage, 'ShowFOV')
 local RageChecks = RageChecksPage:AddLeftGroupbox('Checks')
 addToggle(RageChecks, 'rage_visiblecheck', 'Wallcheck', Rage, 'VisibleCheck')
@@ -2150,12 +2141,13 @@ end))
 -- ── ESP: HawkTokaiLib draws all of it: boxes, health bars, damage numbers, tracers, arrows, skeletons and chams.
 -- The hub only picks the targets and writes each kind's page onto their objects. An NPC or a zombie gives its own health
 -- through ESP.Adapter.Health, because its humanoid keeps full health.
--- Each kind has its own page. Every scan reads the pages and writes the values onto each object, and a change on a page
--- asks for a scan at once. Names, distance and the health number are switches on the Settings page.
+-- Each kind has its own page with the whole feature set: name, distance, health, box, skeleton, chams, tracer, arrow and
+-- the visibility switches. Every scan reads the pages and writes the values onto each object, and a change on a page asks
+-- for a scan at once. The overlay and the night vision stay on the Settings page.
 do
     local esp = Library.ESP
     local G = esp.GlobalConfig
-    -- The lib's switches. Each object decides what it shows from its kind's page.
+    -- The lib's switches. The ones a kind's page owns are given to the lib per object while it draws (see GATED below).
     G.Billboards = true
     G.Distance = true
     G.Meters = true
@@ -2193,7 +2185,6 @@ do
     local espObjectOf, espNameOf = {}, {}
     local espVehicleService, espVehicleAt = nil, 0
     local cfgOf = {}
-    local espTextSize = 16
 
     local function forceScan()
         espForce = true
@@ -2208,17 +2199,17 @@ do
         return element.Value
     end
 
-    -- Players, NPCs, zombies, corpses and vehicles. Corpses and vehicles have no health to show.
+    -- Players, NPCs, zombies, corpses and vehicles. Corpses and vehicles have no health to show, and a vehicle has no bones.
     local kinds = {
         { key = 'player', title = 'Players', color = Color3.fromRGB(255, 255, 255), on = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
         { key = 'npc', title = 'NPCs', color = Color3.fromRGB(255, 170, 60), on = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
         { key = 'zombie', title = 'Zombies', color = Color3.fromRGB(120, 255, 120), on = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
-        { key = 'corpse', title = 'Corpses', color = Color3.fromRGB(190, 190, 190), on = false, box = true, health = false, skeleton = false, tracer = false, arrow = false, chams = false },
+        { key = 'corpse', title = 'Corpses', color = Color3.fromRGB(190, 190, 190), on = false, box = true, health = false, skeleton = true, tracer = false, arrow = false, chams = false },
         { key = 'vehicle', title = 'Vehicles', color = Color3.fromRGB(90, 170, 255), on = false, box = true, health = false, skeleton = false, tracer = false, arrow = false, chams = false },
     }
 
-    -- One page per kind: the main settings on the left, the tracer and arrow under them, the box and health on the right,
-    -- then the skeleton and the chams.
+    -- One page per kind. Left: the switch and colour, the text, the tracer and arrow. Right: the box and health, the skeleton
+    -- with the head dot and the chams, and the visibility switches.
     local function buildPage(spec)
         local flag = 'esp_' .. spec.key
         local sub = tab:CreateSubTab({ Name = spec.title })
@@ -2231,6 +2222,18 @@ do
             main:CreateToggle({ Name = 'Hide teammates', CurrentValue = false, Flag = 'esp_player_hideteam', Callback = forceScan })
             main:CreateColorPicker({ Name = 'Ally colour', Color = esp.Players.AllyColor, Flag = 'esp_player_ally', Callback = forceScan })
             main:CreateToggle({ Name = 'Show dead in grey', CurrentValue = false, Flag = 'esp_player_dead', Callback = forceScan })
+        end
+
+        local text = sub:CreateGroupbox({ Name = 'Text', Side = 'Left' })
+        text:CreateToggle({ Name = 'Name', CurrentValue = true, Flag = flag .. '_name', Callback = forceScan })
+        text:CreateToggle({ Name = 'Distance', CurrentValue = true, Flag = flag .. '_distext', Callback = forceScan })
+        text:CreateToggle({ Name = 'Distance in metres', CurrentValue = true, Flag = flag .. '_metres', Callback = forceScan })
+        text:CreateToggle({ Name = 'Speed', CurrentValue = false, Flag = flag .. '_speed', Callback = forceScan })
+        text:CreateToggle({ Name = 'Held item', CurrentValue = false, Flag = flag .. '_tool', Callback = forceScan })
+        text:CreateToggle({ Name = 'Text scales with the box', CurrentValue = true, Flag = flag .. '_dyn', Callback = forceScan })
+        text:CreateSlider({ Name = 'Text size', Range = { 10, 24 }, Increment = 1, CurrentValue = 16, Flag = flag .. '_textsize', Callback = forceScan })
+        if spec.health then
+            text:CreateToggle({ Name = 'Health number', CurrentValue = false, Flag = flag .. '_hptext', Callback = forceScan })
         end
 
         local lines = sub:CreateGroupbox({ Name = 'Tracer and arrow', Side = 'Left' })
@@ -2268,18 +2271,30 @@ do
             look:CreateToggle({ Name = 'Damage numbers', CurrentValue = true, Flag = flag .. '_dmg', Callback = forceScan })
         end
 
-        local chamsBox = sub:CreateGroupbox({ Name = 'Chams and skeleton', Side = 'Right' })
+        local bones = sub:CreateGroupbox({ Name = 'Skeleton and chams', Side = 'Right' })
         if spec.skeleton then
-            local skel = chamsBox:CreateToggle({ Name = 'Skeleton', CurrentValue = false, Flag = flag .. '_skel', Callback = forceScan })
-            local skelOpts = chamsBox:DependencyBox({ Depends = skel, Value = true })
+            local skel = bones:CreateToggle({ Name = 'Skeleton', CurrentValue = false, Flag = flag .. '_skel', Callback = forceScan })
+            local skelOpts = bones:DependencyBox({ Depends = skel, Value = true })
             skelOpts:CreateSlider({ Name = 'Line thickness', Range = { 1, 4 }, Increment = 1, CurrentValue = 1, Flag = flag .. '_skthick', Callback = forceScan })
             skelOpts:CreateSlider({ Name = 'Transparency', Range = { 0, 1 }, Increment = 0.05, CurrentValue = 0, Flag = flag .. '_sktrans', Callback = forceScan })
+            bones:CreateToggle({ Name = 'Head dot', CurrentValue = false, Flag = flag .. '_head', Callback = forceScan })
         end
-        local chams = chamsBox:CreateToggle({ Name = 'Chams', CurrentValue = spec.chams, Flag = flag .. '_chams', Callback = forceScan })
-        local chamsOpts = chamsBox:DependencyBox({ Depends = chams, Value = true })
+        local chams = bones:CreateToggle({ Name = 'Chams', CurrentValue = spec.chams, Flag = flag .. '_chams', Callback = forceScan })
+        local chamsOpts = bones:DependencyBox({ Depends = chams, Value = true })
         chamsOpts:CreateSlider({ Name = 'Fill transparency', Range = { 0, 1 }, Increment = 0.05, CurrentValue = 0.65, Flag = flag .. '_chfill', Callback = forceScan })
         chamsOpts:CreateToggle({ Name = 'Outline', CurrentValue = true, Flag = flag .. '_choutline', Callback = forceScan })
         chamsOpts:CreateToggle({ Name = 'Through walls', CurrentValue = true, Flag = flag .. '_chwall', Callback = forceScan })
+
+        -- Wall check, only-visible and distance fade: the lib's own switches, given to this kind's objects only.
+        local vis = sub:CreateGroupbox({ Name = 'Visibility', Side = 'Right' })
+        vis:CreateToggle({ Name = 'Wall check', CurrentValue = false, Flag = flag .. '_wall', Callback = forceScan })
+        vis:CreateToggle({ Name = 'Only visible', CurrentValue = false, Flag = flag .. '_visonly', Callback = forceScan })
+        vis:CreateColorPicker({ Name = 'Visible colour', Color = Color3.fromRGB(90, 255, 120), Flag = flag .. '_viscolor', Callback = forceScan })
+        vis:CreateColorPicker({ Name = 'Hidden colour', Color = Color3.fromRGB(255, 80, 80), Flag = flag .. '_hidcolor', Callback = forceScan })
+        vis:CreateSlider({ Name = 'Check every', Range = { 1, 10 }, Increment = 1, CurrentValue = 1, Suffix = ' frames', Flag = flag .. '_visevery', Callback = forceScan })
+        local fade = vis:CreateToggle({ Name = 'Distance fade', CurrentValue = false, Flag = flag .. '_fade', Callback = forceScan })
+        local fadeOpts = vis:DependencyBox({ Depends = fade, Value = true })
+        fadeOpts:CreateSlider({ Name = 'Fade start', Range = { 0.1, 1 }, Increment = 0.05, CurrentValue = 0.6, Flag = flag .. '_fadestart', Callback = forceScan })
     end
 
     for _, spec in ipairs(kinds) do
@@ -2354,37 +2369,58 @@ do
         return {
             on = read(f .. '_on') == true,
             color = read(f .. '_color') or spec.color,
-            dist = tonumber(read(f .. '_dist')) or 5000,
+            maxDist = tonumber(read(f .. '_dist')) or 5000,
+            -- The text
+            name = read(f .. '_name') ~= false,
+            distText = read(f .. '_distext') ~= false,
+            metres = read(f .. '_metres') ~= false,
+            speed = read(f .. '_speed') == true,
+            tool = read(f .. '_tool') == true,
+            dynText = read(f .. '_dyn') ~= false,
+            textSize = tonumber(read(f .. '_textsize')) or 16,
+            hpText = spec.health and read(f .. '_hptext') == true,
+            -- The box and the health
             box = read(f .. '_box') == true,
+            boxType = read(f .. '_boxtype') or '2D',
             boxStyle = read(f .. '_boxstyle') or 'Full',
             boxThick = tonumber(read(f .. '_boxthick')) or 1,
+            boxTrans = tonumber(read(f .. '_boxtrans')) or 0,
             boxFill = read(f .. '_boxfill') == true,
             hp = spec.health and read(f .. '_hp') == true,
             hpSide = read(f .. '_hpside') or 'Left',
             hpGrad = read(f .. '_hpgrad') ~= false,
             dmg = spec.health and read(f .. '_dmg') ~= false,
-            skel = read(f .. '_skel') == true,
+            -- The skeleton and the chams
+            skel = spec.skeleton and read(f .. '_skel') == true,
+            skThick = tonumber(read(f .. '_skthick')) or 1,
+            skTrans = tonumber(read(f .. '_sktrans')) or 0,
+            head = spec.skeleton and read(f .. '_head') == true,
+            chams = read(f .. '_chams') == true,
+            chFill = tonumber(read(f .. '_chfill')) or 0.65,
+            chOutline = read(f .. '_choutline') ~= false,
+            chWall = read(f .. '_chwall') ~= false,
+            -- The tracer and the arrow
             tracer = read(f .. '_tracer') == true,
             tFrom = read(f .. '_tfrom') or 'Bottom',
             tTo = read(f .. '_tto') or 'Feet',
             tThick = tonumber(read(f .. '_tthick')) or 2,
+            tTrans = tonumber(read(f .. '_ttrans')) or 0,
             arrow = read(f .. '_arrow') == true,
             aShape = read(f .. '_ashape') or 'Arrow',
             aPlace = read(f .. '_aplace') or 'Edge',
             aSize = tonumber(read(f .. '_asize')) or 12,
-            chams = read(f .. '_chams') == true,
-            chFill = tonumber(read(f .. '_chfill')) or 0.65,
-            chWall = read(f .. '_chwall') ~= false,
-            boxType = read(f .. '_boxtype') or '2D',
-            boxTrans = tonumber(read(f .. '_boxtrans')) or 0,
-            tTrans = tonumber(read(f .. '_ttrans')) or 0,
-            skThick = tonumber(read(f .. '_skthick')) or 1,
-            skTrans = tonumber(read(f .. '_sktrans')) or 0,
-            chOutline = read(f .. '_choutline') ~= false,
             aMargin = tonumber(read(f .. '_amargin')) or 60,
             aOutline = read(f .. '_aoutline') ~= false,
             aFade = read(f .. '_afade') == true,
             aPulse = read(f .. '_apulse') == true,
+            -- The visibility
+            wall = read(f .. '_wall') == true,
+            visOnly = read(f .. '_visonly') == true,
+            visColor = read(f .. '_viscolor') or Color3.fromRGB(90, 255, 120),
+            hidColor = read(f .. '_hidcolor') or Color3.fromRGB(255, 80, 80),
+            visEvery = math.max(tonumber(read(f .. '_visevery')) or 1, 1),
+            fade = read(f .. '_fade') == true,
+            fadeStart = tonumber(read(f .. '_fadestart')) or 0.6,
         }
     end
 
@@ -2476,6 +2512,179 @@ do
         return nil
     end
 
+    -- The lib switches the hub gives each object while the lib draws it. Each object sets its own kind's values for the
+    -- length of its own frame, and the lib's values come back after the frame, so the other kinds and the overlay keep theirs.
+    local GATED = { 'Billboards', 'Distance', 'Meters', 'DynamicText', 'Speed', 'ShowTool', 'HealthText', 'DamageText', 'HeadDots',
+        'VisibleCheck', 'VisibleOnly', 'VisibleEvery', 'VisibleColor', 'HiddenColor', 'Fade', 'FadeStart' }
+    local gatedSaved = {}
+
+    -- The bones of the three naming schemes. The game's characters are R6 humanoids with R15 part names, so the rig type
+    -- cannot say which names are there: each scheme is counted by the parts the model really has, and the most counted wins.
+    local BONES = {
+        {
+            { 'Head', 'UpperTorso' }, { 'UpperTorso', 'LowerTorso' },
+            { 'UpperTorso', 'LeftUpperArm' }, { 'LeftUpperArm', 'LeftLowerArm' }, { 'LeftLowerArm', 'LeftHand' },
+            { 'UpperTorso', 'RightUpperArm' }, { 'RightUpperArm', 'RightLowerArm' }, { 'RightLowerArm', 'RightHand' },
+            { 'LowerTorso', 'LeftUpperLeg' }, { 'LeftUpperLeg', 'LeftLowerLeg' }, { 'LeftLowerLeg', 'LeftFoot' },
+            { 'LowerTorso', 'RightUpperLeg' }, { 'RightUpperLeg', 'RightLowerLeg' }, { 'RightLowerLeg', 'RightFoot' },
+        },
+        {
+            { 'Head', 'Torso' }, { 'Torso', 'Left Arm' }, { 'Torso', 'Right Arm' }, { 'Torso', 'Left Leg' }, { 'Torso', 'Right Leg' },
+        },
+        {
+            { 'Head', 'Torso' }, { 'Torso', 'LeftArm' }, { 'Torso', 'RightArm' }, { 'Torso', 'LeftLeg' }, { 'Torso', 'RightLeg' },
+        },
+    }
+
+    -- The bone pairs of a model: the naming scheme with the most of its bones present, or nil when no scheme's names are there.
+    local function bonesOf(object, model)
+        if object._boneModel == model and object._bones then
+            return object._bones
+        end
+        local best, most = nil, 0
+        for _, set in ipairs(BONES) do
+            local count = 0
+            for _, pair in ipairs(set) do
+                if model:FindFirstChild(pair[1]) and model:FindFirstChild(pair[2]) then
+                    count = count + 1
+                end
+            end
+            if count > most then
+                best, most = set, count
+            end
+        end
+        if best then
+            object._boneModel, object._bones = model, best
+        end
+        return best
+    end
+
+    -- A rig no scheme names: the Motor6D joints of the model, each joining its two parts. Cached per model.
+    local function jointsOf(object, model)
+        if object._jointModel ~= model then
+            local joints = {}
+            for _, item in ipairs(model:GetDescendants()) do
+                if item:IsA('Motor6D') and item.Part0 and item.Part1 then
+                    joints[#joints + 1] = { item.Part0, item.Part1 }
+                    if #joints >= 300 then break end
+                end
+            end
+            object._joints, object._jointModel = joints, model
+        end
+        return object._joints
+    end
+
+    -- The screen point of a world point in a scene, or nil when the point is behind the camera. Same maths as the lib's projection.
+    local function screenPoint(scene, point)
+        local camera = scene.Camera()
+        if camera == nil then return nil end
+        local cf = camera.CFrame
+        local offset = point - cf.Position
+        local depth = offset:Dot(cf.LookVector)
+        if depth <= 0 then return nil end
+        local size = scene.Size()
+        local half = math.tan(math.rad(camera.FieldOfView) * 0.5)
+        local aspect = size.X / math.max(size.Y, 1)
+        local x = offset:Dot(cf.RightVector) / (depth * half * aspect)
+        local y = offset:Dot(cf.UpVector) / (depth * half)
+        return Vector2.new((x * 0.5 + 0.5) * size.X, (0.5 - y * 0.5) * size.Y)
+    end
+
+    -- The lib's tint for a skeleton line, as far as the hub reaches it: the rainbow colour when Rainbow is on, then the
+    -- visibility colour when this kind's VisibleCheck is on. Team and friend colours are not applied to skeleton lines.
+    local function tintOf(object, color)
+        local gc = esp.GlobalConfig
+        if gc.Rainbow == true and esp.RainbowColor then
+            color = esp.RainbowColor
+        end
+        if gc.VisibleCheck == true and object._Visible ~= nil then
+            if object._Visible then
+                return gc.VisibleColor
+            end
+            return gc.HiddenColor
+        end
+        return color
+    end
+
+    -- Replaces the lib's skeleton update with one that takes its bones from the parts the model really has. The lib takes its
+    -- bones from the rig type, and these characters are R6 with R15 part names, so it drew nothing. The lines still go
+    -- through the lib's own pool, so the lib's hide and show keep working.
+    local function hookSkeleton(object)
+        local component = object.Components.Skeleton
+        local pool = component.Pools and component.Pools[1]
+        if pool == nil then
+            return
+        end
+        component.Update = function()
+            local settings = object.CurrentSettings
+            local screen = object._LastScreenPos
+            local scene = object.Scene
+            local model = settings.Model
+            local shown = component.Visible and screen ~= nil and screen[2] == true and esp.GlobalConfig.Skeleton == true
+                and settings.Skeleton.Enabled == true and scene ~= nil and model ~= nil
+            pool.Begin()
+            if shown then
+                local color = tintOf(object, settings.Skeleton.Color)
+                local thickness = settings.Skeleton.Thickness
+                local transparency = settings.Skeleton.Transparency
+                local bones = bonesOf(object, model)
+                if bones then
+                    for _, pair in ipairs(bones) do
+                        local a, b = model:FindFirstChild(pair[1]), model:FindFirstChild(pair[2])
+                        if a and b then
+                            local pa, pb = screenPoint(scene, a.Position), screenPoint(scene, b.Position)
+                            if pa and pb then
+                                pool.Line(pa, pb, color, thickness, transparency)
+                            end
+                        end
+                    end
+                else
+                    for _, joint in ipairs(jointsOf(object, model)) do
+                        local a, b = joint[1], joint[2]
+                        if a.Parent and b.Parent then
+                            local pa, pb = screenPoint(scene, a.Position), screenPoint(scene, b.Position)
+                            if pa and pb then
+                                pool.Line(pa, pb, color, thickness, transparency)
+                            end
+                        end
+                    end
+                end
+            end
+            pool.End()
+        end
+    end
+
+    -- Wraps the object's Render once: the kind's switches go to the lib for this frame, the skeleton is replaced once the
+    -- lib has built its components, and the name switch hides the name label the lib draws with the billboard.
+    local function hookObject(object)
+        local render = object.Render
+        object.Render = function(self, ...)
+            local style = object.Style
+            if style == nil then
+                return render(self, ...)
+            end
+            if not object._skeletonHooked and object.Components.Skeleton then
+                object._skeletonHooked = true
+                hookSkeleton(object)
+            end
+            for index, key in ipairs(GATED) do
+                gatedSaved[index] = G[key]
+                G[key] = style[key]
+            end
+            local ok, err = pcall(render, self, ...)
+            for index, key in ipairs(GATED) do
+                G[key] = gatedSaved[index]
+            end
+            if not ok then
+                error(err, 0)
+            end
+            local billboard = object.Components.Billboard
+            if billboard and style.ShowName == false and billboard.Frames[1] then
+                billboard.Frames[1].Visible = false
+            end
+        end
+    end
+
     -- Writes the kind's page onto one object. The lib draws the object from these values.
     local function applyStyle(object, want)
         local cfg = cfgOf[want.kind]
@@ -2483,10 +2692,30 @@ do
         if type(s) ~= 'table' or cfg == nil then return end
         local color = colourFor(want, cfg)
         s.Color = color
-        s.MaxDistance = cfg.dist
-        s.TextSize = espTextSize
+        s.MaxDistance = cfg.maxDist
+        s.TextSize = cfg.textSize
         -- Players, NPCs and zombies keep their health on their actor, which the lib reads through ESP.Adapter.Health.
         object.Actor = want.actor
+        -- The switches the lib reads while it draws this object (see GATED), with the kind's own values.
+        object.Style = {
+            Billboards = cfg.name or cfg.distText or cfg.speed,
+            Distance = cfg.distText,
+            Meters = cfg.metres,
+            DynamicText = cfg.dynText,
+            Speed = cfg.speed,
+            ShowTool = cfg.tool,
+            HealthText = cfg.hpText,
+            DamageText = cfg.dmg,
+            HeadDots = cfg.head,
+            VisibleCheck = cfg.wall,
+            VisibleOnly = cfg.visOnly,
+            VisibleEvery = cfg.visEvery,
+            VisibleColor = cfg.visColor,
+            HiddenColor = cfg.hidColor,
+            Fade = cfg.fade,
+            FadeStart = cfg.fadeStart,
+            ShowName = cfg.name,
+        }
         -- One Box switch: the type picks the 2D or the 3D box, so only one of the two draws.
         local is3D = cfg.boxType == '3D'
         local box = s.Box2D
@@ -2533,15 +2762,10 @@ do
         s.FillTransparency = cfg.chams and cfg.chFill or 1
         s.OutlineTransparency = cfg.chams and cfg.chOutline and 0 or 1
         s.HighlightDepth = cfg.chWall and 'Through walls' or 'Behind walls'
-        -- The damage numbers are a component of the object, so the kind's switch is that component's visibility.
-        local damage = object.Components and object.Components.Damage
-        if damage then damage.Visible = cfg.dmg == true end
     end
 
     local function espSync()
         esp.Players.Enabled = false
-        G.DamageText = true
-        espTextSize = tonumber(read('esp_textsize')) or 16
         for _, spec in ipairs(kinds) do
             cfgOf[spec.key] = readKind(spec)
         end
@@ -2564,6 +2788,7 @@ do
                     object = made
                     espObjectOf[model] = made
                     espNameOf[model] = want.name
+                    hookObject(made)
                 end
             end
             if object then
@@ -2594,7 +2819,8 @@ do
         espObjectOf, espNameOf = {}, {}
     end)
 end
--- ── VISUALS SETTINGS: the ESP text switches, night vision and the preset builder, on the native HawkTokaiLib page.
+-- ── VISUALS SETTINGS: the radar and rainbow overlay, night vision and the preset builder, on the native HawkTokaiLib page.
+-- The text, visibility and skeleton switches are on each kind's own page (esp_block.lua).
 do
     local esp = Library.ESP
     local G = esp.GlobalConfig
@@ -2611,28 +2837,6 @@ do
 
     local okSettings, errSettings = pcall(function()
         local page = Tabs.Visuals.Hawk:CreateSubTab({ Name = 'Settings' })
-
-        local text = page:CreateGroupbox({ Name = 'ESP text', Side = 'Left' })
-        text:CreateToggle({ Name = 'Names', CurrentValue = true, Flag = 'esp_show_names', Callback = function(on) G.Billboards = on == true end })
-        text:CreateToggle({ Name = 'Distance', CurrentValue = true, Flag = 'esp_show_dist', Callback = function(on) G.Distance = on == true end })
-        text:CreateToggle({ Name = 'Distance in metres', CurrentValue = true, Flag = 'esp_meters', Callback = function(on) G.Meters = on == true end })
-        text:CreateToggle({ Name = 'Text scales with the box', CurrentValue = true, Flag = 'esp_dyntext', Callback = function(on) G.DynamicText = on == true end })
-        text:CreateToggle({ Name = 'Head dots, every kind', CurrentValue = false, Flag = 'esp_headdots', Callback = function(on) G.HeadDots = on == true end })
-        text:CreateToggle({ Name = 'Health number', CurrentValue = false, Flag = 'esp_healthtext', Callback = function(on) G.HealthText = on == true end })
-        text:CreateToggle({ Name = 'Speed', CurrentValue = false, Flag = 'esp_speed', Callback = function(on) G.Speed = on == true end })
-        text:CreateToggle({ Name = 'Held item', CurrentValue = false, Flag = 'esp_showtool', Callback = function(on) G.ShowTool = on == true end })
-        text:CreateSlider({ Name = 'Text size', Range = { 10, 24 }, Increment = 1, CurrentValue = 16, Flag = 'esp_textsize' })
-
-        -- Wall check, only-visible and distance fade: the lib's own switches, applied to every object.
-        local vis = page:CreateGroupbox({ Name = 'Visibility', Side = 'Right' })
-        local wall = vis:CreateToggle({ Name = 'Wall check', CurrentValue = false, Flag = 'esp_wallcheck', Callback = function(on) G.VisibleCheck = on == true end })
-        vis:CreateColorPicker({ Name = 'Visible colour', Color = Color3.fromRGB(90, 255, 120), Flag = 'esp_vis_color', Callback = function(c) G.VisibleColor = c end })
-        vis:CreateColorPicker({ Name = 'Hidden colour', Color = Color3.fromRGB(255, 80, 80), Flag = 'esp_hid_color', Callback = function(c) G.HiddenColor = c end })
-        vis:CreateToggle({ Name = 'Only visible', CurrentValue = false, Flag = 'esp_visonly', Callback = function(on) G.VisibleOnly = on == true end })
-        vis:CreateSlider({ Name = 'Check every', Range = { 1, 10 }, Increment = 1, CurrentValue = 1, Suffix = ' frames', Flag = 'esp_visevery', Callback = function(v) G.VisibleEvery = math.max(tonumber(v) or 1, 1) end })
-        local fade = vis:CreateToggle({ Name = 'Distance fade', CurrentValue = false, Flag = 'esp_fade', Callback = function(on) G.Fade = on == true end })
-        local fadeOpts = vis:DependencyBox({ Depends = fade, Value = true })
-        fadeOpts:CreateSlider({ Name = 'Fade start', Range = { 0.1, 1 }, Increment = 0.05, CurrentValue = 0.6, Flag = 'esp_fadestart', Callback = function(v) G.FadeStart = tonumber(v) or 0.6 end })
 
         -- The radar sits in a corner and turns with the view; rainbow recolours every kind.
         local overlay = page:CreateGroupbox({ Name = 'Overlay', Side = 'Right' })
@@ -5120,186 +5324,78 @@ Library:OnUnload(function()
 end)
 
 
+-- The UI Settings tab, laid out like the example's Settings tab: Interface and Configs on the left, then the config
+-- addon's Overlays and Font groups and the Themes picker on the right.
 do
-    -- Fonts: the Hawk built-in fonts. The default is the library font.
-    local FontGroup = Tabs['UI Settings']:AddLeftGroupbox('Fonts')
-    local fontNames = {}
-    for name in pairs(HawkLib.BuiltinFonts) do fontNames[#fontNames + 1] = name end
-    table.sort(fontNames)
-    FontGroup:AddDropdown('ui_font', { Text = 'UI Font', Values = fontNames, Default = HawkLib.DefaultFont }):OnChanged(function(name)
-        local ok, err = pcall(function() HawkLib:SetFont(name) end)
-        if not ok then
-            Library:Notify('Font could not be loaded: ' .. tostring(name))
-            warn('[Fonts] ' .. tostring(err))
-        end
-    end)
-end
-local MenuGroup = Tabs['UI Settings']:AddLeftGroupbox('Menu')
-MenuGroup:AddToggle('ui_keybinds_visible', { Text = 'Keybinds', Default = true }):OnChanged(function(v)
-    HawkWindow:SetKeybindListVisible(v)
-end)
-MenuGroup:AddToggle('ui_watermark_visible', { Text = 'Watermark', Default = true }):OnChanged(function(v)
-    HawkWindow:SetWatermarkVisible(v)
-end)
-HawkWindow:SetKeybindListVisible(true)
-HawkWindow:SetWatermarkVisible(true)
+    local UISettings = Tabs['UI Settings'].Hawk
 
-MenuGroup:AddButton('Unload', function() Library:Unload() end)
-MenuGroup.Hawk:Keybind({
-    Name = 'Menu bind',
-    Default = Enum.KeyCode.RightControl,
-    OnChanged = function(key) HawkWindow:SetKeybind(key) end,
-})
+    local Interface = UISettings:AddLeftGroupbox({ Name = 'Interface', Icon = 'monitor' })
 
--- ── Config: clipboard + BRM5/ files + autoload ─────────────────────────────────
-local HttpService = game:GetService('HttpService')
-local ConfigFolder = 'BRM5'
-local AutoloadPath = ConfigFolder .. '/autoload.txt'
+    Interface:CreateKeybind({
+        Name = 'Toggle UI',
+        CurrentKeybind = 'RightControl',
+        OnChanged = function(Key)
+            HawkWindow:SetKeybind(Key)
+        end,
+    })
 
-local function cfgEncode(value)
-    if typeof(value) == 'Color3' then
-        return { __rgb = { value.R, value.G, value.B } }
-    end
-    return value
-end
+    Interface:CreateDropdown({
+        Name = 'Toggle Button',
+        Options = { 'Mobile only', 'Mobile & PC' },
+        CurrentOption = 'Mobile & PC',
+        AllowNone = false,
+        Flag = 'ui_toggle_platform',
+        Callback = function(Option)
+            HawkWindow:SetToggleButtonPlatform(Option == 'Mobile & PC' and 'Both' or 'Mobile')
+        end,
+    })
 
-local function cfgDecode(value)
-    if type(value) == 'table' and type(value.__rgb) == 'table' then
-        return Color3.new(value.__rgb[1], value.__rgb[2], value.__rgb[3])
-    end
-    return value
-end
+    Interface:CreateToggle({
+        Name = 'Backdrop',
+        CurrentValue = true,
+        Flag = 'ui_backdrop',
+        Callback = function(Value)
+            HawkWindow:SetBackdrop(Value)
+        end,
+    })
 
-local function cfgSnapshot()
-    local snap = {}
-    for flag, ctrl in pairs(Options) do
-        local ok, v = pcall(function() return ctrl.Value end)
-        if ok and v ~= nil then snap[flag] = cfgEncode(v) end
-    end
-    for flag, ctrl in pairs(Toggles) do
-        local ok, v = pcall(function() return ctrl.Value end)
-        if ok and v ~= nil then snap['__t_' .. flag] = cfgEncode(v) end
-    end
-    return snap
-end
+    Interface:CreateSlider({
+        Name = 'Backdrop Tint',
+        Range = { 0, 90 },
+        Increment = 5,
+        Suffix = '%',
+        CurrentValue = 45,
+        Flag = 'ui_backdrop_tint',
+        Callback = function(Value)
+            HawkWindow:SetBackdropTint(Value / 100)
+        end,
+    })
 
-local function cfgApply(data)
-    local applied = 0
-    for key, raw in pairs(data) do
-        if type(key) == 'string' then
-            local v = cfgDecode(raw)
-            if key:sub(1, 4) == '__t_' then
-                local ctrl = Toggles[key:sub(5)]
-                if ctrl and type(v) == 'boolean' then
-                    pcall(function() ctrl:SetValue(v) end); applied += 1
-                end
-            else
-                local ctrl = Options[key]
-                if ctrl then
-                    pcall(function() ctrl:SetValue(v) end); applied += 1
-                end
-            end
-        end
-    end
-    return applied
+    Interface:CreateButton({
+        Name = 'Unload',
+        Icon = 'power',
+        Callback = function()
+            HawkLib:Confirm({
+                Title = 'Unload Tokaihub?',
+                ConfirmText = 'Unload',
+                Callback = function()
+                    Library:Unload()
+                end,
+            })
+        end,
+    })
+
+    -- The keybind list and the watermark start on, so the Overlays group shows them on.
+    HawkWindow:SetKeybindListVisible(true)
+    HawkWindow:SetWatermarkVisible(true)
+
+    -- The config addon builds the Configs groupbox, and its Overlays and Font groups beside it.
+    UISettings:CreateConfigManager({ Name = 'Configs', Side = 'Left' })
+    UISettings:CreateThemeManager({ Name = 'Themes', Side = 'Right' })
 end
 
-local function cfgName(text)
-    local name = tostring(text or ''):gsub('[^%w_%- ]', '')
-    name = name:gsub('^%s+', ''):gsub('%s+$', '')
-    return name
-end
-
-local function cfgPath(name)
-    return ConfigFolder .. '/' .. name .. '.json'
-end
-
-local function cfgEnsureFolder()
-    if not isfolder(ConfigFolder) then makefolder(ConfigFolder) end
-end
-
-local function cfgSaveFile(name)
-    if name == '' then Library:Notify('Enter a config name first.'); return end
-    local ok, err = pcall(function()
-        cfgEnsureFolder()
-        writefile(cfgPath(name), HttpService:JSONEncode(cfgSnapshot()))
-    end)
-    if ok then
-        Library:Notify('Saved config "' .. name .. '".')
-    else
-        Library:Notify('Save failed: ' .. tostring(err))
-    end
-end
-
-local function cfgLoadFile(name)
-    if name == '' then Library:Notify('Enter a config name first.'); return end
-    local ok, raw = pcall(readfile, cfgPath(name))
-    if not ok or type(raw) ~= 'string' then
-        Library:Notify('Config "' .. name .. '" not found.'); return
-    end
-    local okD, data = pcall(function() return HttpService:JSONDecode(raw) end)
-    if not okD or type(data) ~= 'table' then
-        Library:Notify('Config "' .. name .. '" is not valid.'); return
-    end
-    Library:Notify(string.format('Loaded %d settings from "%s".', cfgApply(data), name))
-end
-
-local function cfgSetAutoload(name)
-    if name == '' then Library:Notify('Enter a config name first.'); return end
-    local ok, err = pcall(function()
-        cfgEnsureFolder()
-        writefile(AutoloadPath, name)
-    end)
-    if ok then
-        Library:Notify('Autoload set to "' .. name .. '".')
-    else
-        Library:Notify('Autoload failed: ' .. tostring(err))
-    end
-end
-
-local function cfgClearAutoload()
-    pcall(function()
-        cfgEnsureFolder()
-        writefile(AutoloadPath, '')
-    end)
-    Library:Notify('Autoload cleared.')
-end
-
-local ConfigGroup = Tabs['UI Settings']:AddLeftGroupbox('Config Clipboard')
-ConfigGroup:AddButton('Export to Clipboard', function()
-    local ok, json = pcall(function() return HttpService:JSONEncode(cfgSnapshot()) end)
-    if ok then
-        pcall(setclipboard, json)
-        Library:Notify('Config exported — paste anywhere to save.')
-    else
-        Library:Notify('Export failed: ' .. tostring(json))
-    end
-end)
-ConfigGroup:AddButton('Import from Clipboard', function()
-    local ok, raw = pcall(getclipboard)
-    if not ok or type(raw) ~= 'string' or raw == '' then
-        Library:Notify('Clipboard is empty or unreadable.'); return
-    end
-    local ok2, data = pcall(function() return HttpService:JSONDecode(raw) end)
-    if not ok2 or type(data) ~= 'table' then
-        Library:Notify('Not a valid config string.'); return
-    end
-    Library:Notify(string.format('Imported %d settings.', cfgApply(data)))
-end)
-
-local FileGroup = Tabs['UI Settings']:AddLeftGroupbox('Config File')
-local configNameInput = FileGroup.Hawk:Input({ Name = 'Config Name', Default = 'default', Placeholder = 'name' })
-FileGroup:AddButton('Save Config', function() cfgSaveFile(cfgName(configNameInput:Get())) end)
-FileGroup:AddButton('Load Config', function() cfgLoadFile(cfgName(configNameInput:Get())) end)
-FileGroup:AddButton('Set Autoload', function() cfgSetAutoload(cfgName(configNameInput:Get())) end)
-FileGroup:AddButton('Clear Autoload', cfgClearAutoload)
 -- ────────────────────────────────────────────────────────────────────────────
 
--- Theme picker at the bottom of UI Settings.
-Tabs['UI Settings'].Hawk:ThemeManager({ Name = 'Themes' })
 
--- Autoload: the config named in BRM5/autoload.txt is applied once every control exists.
-local okAuto, autoName = pcall(readfile, AutoloadPath)
-if okAuto and type(autoName) == 'string' and autoName ~= '' then
-    cfgLoadFile(autoName)
-end
+-- Autoload: the config marked as autoload in the Configs group is applied once every control exists.
+HawkWindow:LoadAutoload()
