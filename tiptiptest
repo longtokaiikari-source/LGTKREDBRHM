@@ -607,13 +607,13 @@ local Silent = {
     LockKey="Q",               -- Manual mode key
     LockRadius=140,            -- Manual mode search radius (px)
     DynamicHysteresis=24,      -- Dynamic switch threshold (px)
-    AimSmooth=true,           -- Smooth aim enabled
+    AimSmooth=false,           -- Smooth aim enabled
     AimSmoothFactor=7,         -- Smooth factor (1-15)
     AimDeadzone=2,             -- Min px to move per frame
     AimMaxStep=28,             -- Max px to move per frame
     CameraFallback=true,       -- Camera CFrame fallback when mousemoverel unavail
     ReacquireOnAim=true,       -- Reacquire target when RMB pressed
-    ShowTargetDot=true,       -- Show dot on locked target
+    ShowTargetDot=false,       -- Show dot on locked target
     TargetRefreshRate=0.12,    -- Rescan interval (seconds)
     TriggerHoldOnly=false,     -- Triggerbot only fires while RMB held
 }
@@ -1167,6 +1167,18 @@ function Combat.TriggerStep(actor,now,fire)
     fire();Combat.lastShot=now;return true
 end
 function Combat.Fire()
+    if Combat.IsTouch() then
+        local weapon=Combat.Weapon()
+        local melee=Combat.Melee
+        if weapon and not weapon._firearm and melee and melee.class and type(melee.class._use)=="function" then
+            pcall(melee.class._use,weapon,true)
+            return
+        end
+        local character=AimLocalPlayer.Character
+        local tool=character and character:FindFirstChildOfClass("Tool")
+        if tool then pcall(function() tool:Activate() end) end
+        return
+    end
     if mouse1click then mouse1click()
     elseif mouse1press and mouse1release then
         Combat.mouseHeld=true;mouse1press()
@@ -1204,7 +1216,7 @@ function Combat.Discharge(weapon)
         if ok and ret~=false then return true end
         Combat.WarnShot('Discharge: '..(ok and 'refused' or tostring(ret)))
     end
-    if not Combat.MenuOpen() then Combat.Fire() end
+    if Combat.IsTouch() or not Combat.MenuOpen() then Combat.Fire() end
     return true
 end
 -- Triggerbot shot: direct discharge when a firearm is equipped (works without a mouse); a mouse click
@@ -1214,7 +1226,7 @@ function Combat.Shoot()
     if weapon and weapon._firearm then
         if weapon._reloading or not Combat.HasAmmo(weapon) then return end
         Combat.Discharge(weapon)
-    elseif not Combat.MenuOpen() then
+    elseif Combat.IsTouch() or not Combat.MenuOpen() then
         Combat.Fire()
     end
 end
@@ -1629,85 +1641,51 @@ end
 
 
 
-local GRAD_FOV_SEGMENTS = 48
--- The gradient ring is Drawing lines on PC. On touch it is GUI frames, like the solid fill, because the Drawing lines
--- do not show right on phones.
+-- The gradient ring is one circle frame with an outline, so it stays round at any radius and keeps one thickness.
+-- Its colour runs across the outline through a UIGradient on the stroke, which spins with the phase. The fill is a
+-- circle with its own gradient. PC and touch both use this, so the ring is the same on both.
 local function makeGradientRing()
-    local segments = {}
-    local frames = Combat.IsTouch() or not Drawing
-    -- One ScreenGui for the ring and the fill. Its pixels are the screen's pixels, the same as the Drawing lines.
     local gui=Instance.new("ScreenGui")
     gui.Name="LinoriaFOVGradient";gui.IgnoreGuiInset=true;gui.ResetOnSpawn=false
     gui.DisplayOrder=0;gui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
     gui.Parent=(gethui and gethui()) or game:GetService("CoreGui")
     Combat.gradientGui=gui
-    for i = 1, GRAD_FOV_SEGMENTS do
-        if frames then
-            local seg=Instance.new("Frame")
-            seg.AnchorPoint=Vector2.new(.5,.5);seg.BorderSizePixel=0
-            seg.BackgroundColor3=Color3.new(1,1,1);seg.BackgroundTransparency=0
-            seg.ZIndex=2;seg.Visible=false;seg.Parent=gui
-            segments[i]=seg
-        else
-            local ln = Drawing.new("Line")
-            table.insert(Combat.drawings,ln)
-            ln.Thickness = 2
-            ln.Transparency = 1
-            ln.Visible = false
-            segments[i] = ln
-        end
-    end
-    local ring = { segments = segments, frames = frames }
-
-    function ring:hide()
-        for _, ln in ipairs(self.segments) do ln.Visible = false end
-    end
-
-    -- A single UIGradient avoids seams between translucent Drawing polygons.
+    local outline=Instance.new("Frame")
+    outline.Name="Ring";outline.AnchorPoint=Vector2.new(.5,.5);outline.BorderSizePixel=0
+    outline.BackgroundTransparency=1;outline.Visible=false;outline.ZIndex=2;outline.Parent=gui
+    local outlineCorner=Instance.new("UICorner");outlineCorner.CornerRadius=UDim.new(1,0);outlineCorner.Parent=outline
+    local stroke=Instance.new("UIStroke");stroke.Thickness=1;stroke.Color=Color3.new(1,1,1);stroke.Parent=outline
+    local strokeGradient=Instance.new("UIGradient");strokeGradient.Parent=stroke
     local fill=Instance.new("Frame")
     fill.Name="Fill";fill.AnchorPoint=Vector2.new(.5,.5)
     fill.BackgroundColor3=Color3.new(1,1,1);fill.BorderSizePixel=0
     fill.Visible=false;fill.Active=false;fill.Parent=gui
-    local corner=Instance.new("UICorner");corner.CornerRadius=UDim.new(1,0);corner.Parent=fill
+    local fillCorner=Instance.new("UICorner");fillCorner.CornerRadius=UDim.new(1,0);fillCorner.Parent=fill
     local gradient=Instance.new("UIGradient");gradient.Parent=fill
-    local hideOutline=ring.hide
+    local ring={phase=0,outline=outline,stroke=stroke,strokeGradient=strokeGradient,fill=fill,gradient=gradient}
     function ring:hide()
-        hideOutline(self);fill.Visible=false
+        self.outline.Visible=false;self.fill.Visible=false
     end
-    ring.phase=0
     function ring:draw(center,radius,colorA,colorB,filled,alpha,dt)
         if Silent.GradientSpin then
             self.phase=(self.phase+(dt or 0)*Silent.GradientSpinSpeed*math.pi*2)%(math.pi*2)
         else self.phase=0 end
-        local n=#self.segments
-        for i,seg in ipairs(self.segments) do
-            local a0=(i-1)/n*math.pi*2
-            local a1=i/n*math.pi*2
-            local colour=colorA:Lerp(colorB,(math.sin((a0+a1)*.5-self.phase)+1)*.5)
-            local p0=center+Vector2.new(math.cos(a0),math.sin(a0))*radius
-            local p1=center+Vector2.new(math.cos(a1),math.sin(a1))*radius
-            if self.frames then
-                local d=p1-p0
-                local mid=(p0+p1)*.5
-                seg.Position=UDim2.fromOffset(mid.X,mid.Y)
-                seg.Size=UDim2.fromOffset(d.Magnitude+1,2)
-                seg.Rotation=math.deg(math.atan2(d.Y,d.X))
-                seg.BackgroundColor3=colour
-            else
-                seg.From=p0;seg.To=p1
-                seg.Color=colour
-                seg.Transparency=1;seg.ZIndex=1
-            end
-            seg.Visible=true
-        end
-        fill.Visible=filled and alpha>0
-        fill.Position=UDim2.fromOffset(center.X,center.Y)
-        fill.Size=UDim2.fromOffset(radius*2,radius*2)
-        fill.BackgroundTransparency=1-math.clamp(alpha,0,1)
-        gradient.Color=ColorSequence.new(colorA,colorB)
-        gradient.Rotation=90+math.deg(self.phase)
+        local size=math.max(radius,0)*2
+        local angle=90+math.deg(self.phase)
+        local colours=ColorSequence.new(colorA,colorB)
+        self.outline.Position=UDim2.fromOffset(center.X,center.Y)
+        self.outline.Size=UDim2.fromOffset(size,size)
+        self.outline.Visible=size>0
+        self.stroke.Color=colorA
+        self.strokeGradient.Color=colours
+        self.strokeGradient.Rotation=angle
+        self.fill.Position=UDim2.fromOffset(center.X,center.Y)
+        self.fill.Size=UDim2.fromOffset(size,size)
+        self.fill.Visible=filled==true and alpha>0 and size>0
+        self.fill.BackgroundTransparency=1-math.clamp(alpha,0,1)
+        self.gradient.Color=colours
+        self.gradient.Rotation=angle
     end
-
     return ring
 end
 
@@ -1863,61 +1841,14 @@ addSlider(SilentGroup, 'silent_distance', 'Max Distance', Silent, 'MaxDistance',
 addToggle(SilentGroup, 'silent_fov_enabled', 'FOV Check', Silent, 'FOVEnabled')
 addToggle(SilentGroup, 'silent_sticky', 'Sticky Aim', Silent, 'StickyAim')
 
--- ── Aim Lock (Zeth extended targeting) ──────────────────────────────────────
-local AimLockGroup = MainSilent:AddLeftGroupbox('Aim Lock')
-
-AimLockGroup:AddDropdown('silent_lock_mode', {
-    Text = 'Lock Mode', Values = { 'Sticky', 'Dynamic', 'Manual' },
-    Default = Silent.LockMode,
-}):OnChanged(function(v) Silent.LockMode = v; Combat.sticky = nil; Combat.target = nil end)
-
--- Dynamic: hysteresis threshold
-local DynBox = AimLockGroup:AddDependencyBox()
-addSlider(DynBox, 'silent_dyn_hyst', 'Hysteresis', Silent, 'DynamicHysteresis', 1, 120, 0, ' px')
-DynBox:SetupDependencies({ { Options.silent_lock_mode, 'Dynamic' } })
-
--- Manual: key bind + search radius
-local ManBox = AimLockGroup:AddDependencyBox()
-ManBox:AddDropdown('silent_lock_key', {
-    Text = 'Lock Key',
-    Values = {
-        'Q','E','F','G','H','X','Z','C','V','R','T','Y',
-        'LeftAlt','RightAlt','LeftControl','RightControl',
-        'LeftShift','RightShift','CapsLock','Tab',
-        'Backspace','Delete','Insert','Home','End',
-        'PageUp','PageDown',
-        'F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12',
-    },
-    Default = Silent.LockKey,
-}):OnChanged(function(v) Silent.LockKey = v end)
-addSlider(ManBox, 'silent_lock_radius', 'Lock Radius', Silent, 'LockRadius', 20, 500, 0, ' px')
-ManBox:SetupDependencies({ { Options.silent_lock_mode, 'Manual' } })
-
-AimLockGroup:AddDropdown('silent_priority', {
-    Text = 'Target Priority',
-    Values = { 'Closest to Aim', 'Closest Distance', 'Lowest HP' },
+SilentGroup:AddDropdown('silent_priority', {
+    Text = 'Target Priority', Values = { 'Closest to Aim', 'Closest Distance', 'Lowest HP' },
     Default = Silent.TargetPriority,
 }):OnChanged(function(v) Silent.TargetPriority = v; Combat.sticky = nil; Combat.target = nil end)
-
-AimLockGroup:AddDropdown('silent_selection_ref', {
-    Text = 'Selection Reference',
-    Values = { 'Crosshair', 'Mouse Cursor' },
+SilentGroup:AddDropdown('silent_selection_ref', {
+    Text = 'Selection Reference', Values = { 'Crosshair', 'Mouse Cursor' },
     Default = Silent.SelectionRef,
 }):OnChanged(function(v) Silent.SelectionRef = v end)
-
--- Smooth Aim + sub-options
-addToggle(AimLockGroup, 'silent_smooth', 'Smooth Aim', Silent, 'AimSmooth')
-local SmoothBox = AimLockGroup:AddDependencyBox()
-addSlider(SmoothBox, 'silent_smooth_factor',   'Smooth Factor', Silent, 'AimSmoothFactor',  1,  15, 0, '')
-addSlider(SmoothBox, 'silent_smooth_deadzone', 'Deadzone',      Silent, 'AimDeadzone',       0,  20, 0, ' px')
-addSlider(SmoothBox, 'silent_smooth_maxstep',  'Max Step',      Silent, 'AimMaxStep',        4, 120, 0, ' px')
-addToggle(SmoothBox, 'silent_cam_fallback', 'Camera Fallback', Silent, 'CameraFallback')
-SmoothBox:SetupDependencies({ { Toggles.silent_smooth, true } })
-
-addToggle(AimLockGroup, 'silent_target_dot',  'Target Dot',        Silent, 'ShowTargetDot')
-addToggle(AimLockGroup, 'silent_reacquire',   'Reacquire on Aim',  Silent, 'ReacquireOnAim')
-addToggle(AimLockGroup, 'silent_hold_only',   'Hold-Only Trigger', Silent, 'TriggerHoldOnly')
--- ────────────────────────────────────────────────────────────────────────────
 
 local PredictionGroup = MainSilent:AddRightGroupbox('Prediction')
 addToggle(PredictionGroup, 'silent_auto_prediction', 'Auto Prediction', Silent, 'AutoPrediction')
@@ -1938,6 +1869,7 @@ TriggerControl:AddKeyPicker('trigger_key', {
 TriggerKeyPicker = Options.trigger_key
 addSlider(TriggerGroup, 'trigger_reaction', 'Reaction Time', TriggerBotSettings, 'ReactionTime', 0, 500, 0, ' ms')
 addSlider(TriggerGroup, 'trigger_shoot', 'Shoot Time', TriggerBotSettings, 'ShootTime', 0, 1000, 0, ' ms')
+addToggle(TriggerGroup, 'silent_hold_only', 'Hold-Only Trigger', Silent, 'TriggerHoldOnly')
 addTargets(TriggerGroup, 'trigger_targets', TriggerBotSettings)
 addToggle(TriggerGroup, 'trigger_teamcheck', 'Team Check', TriggerBotSettings, 'TeamCheck')
 addToggle(TriggerGroup, 'trigger_visiblecheck', 'Wallcheck', TriggerBotSettings, 'VisibleCheck')
@@ -2201,13 +2133,13 @@ do
         return element.Value
     end
 
-    -- Players, NPCs, zombies, corpses and vehicles. Corpses and vehicles have no health to show, and a vehicle has no bones.
+    -- Players, NPCs, zombies and vehicles. A vehicle has no health to show and no bones. The dead of the first three are on
+    -- each page's Show dead switch, in the page's dead colour. Only the first three have a 3D preview.
     local kinds = {
-        { key = 'player', title = 'Players', color = Color3.fromRGB(255, 255, 255), on = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
-        { key = 'npc', title = 'NPCs', color = Color3.fromRGB(255, 170, 60), on = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
-        { key = 'zombie', title = 'Zombies', color = Color3.fromRGB(120, 255, 120), on = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
-        { key = 'corpse', title = 'Corpses', color = Color3.fromRGB(190, 190, 190), on = false, box = true, health = false, skeleton = true, tracer = false, arrow = false, chams = false },
-        { key = 'vehicle', title = 'Vehicles', color = Color3.fromRGB(90, 170, 255), on = false, box = true, health = false, skeleton = false, tracer = false, arrow = false, chams = false },
+        { key = 'player', title = 'Players', color = Color3.fromRGB(255, 255, 255), on = true, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'npc', title = 'NPCs', color = Color3.fromRGB(255, 170, 60), on = true, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie', title = 'Zombies', color = Color3.fromRGB(120, 255, 120), on = false, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'vehicle', title = 'Vehicles', color = Color3.fromRGB(90, 170, 255), on = false, dead = false, preview = false, box = true, health = false, skeleton = false, tracer = false, arrow = false, chams = false },
     }
 
     -- One page per kind. Left: the switch and colour, the text, the tracer and arrow. Right: the box and health, the skeleton
@@ -2216,14 +2148,16 @@ do
         local flag = 'esp_' .. spec.key
         local sub = tab:CreateSubTab({ Name = spec.title })
 
-        -- The 3D preview: the lib's viewport with this page's ESP drawn over a model. The model is the built-in avatar.
-        local shot = sub:CreateGroupbox({ Name = 'Preview', Side = 'Right' })
-        local view = shot:CreateViewport({ Name = spec.title, Desc = 'The ESP of this page, on the nearest one in the game', Model = 'Avatar', Height = 200, SpinSpeed = 20 })
-        local okView, attach = pcall(function() return esp:AttachPreview(view) end)
-        if okView then
-            previews[#previews + 1] = { spec = spec, attach = attach, view = view, shown = 'Avatar' }
-        else
-            warn('[ESP preview ' .. spec.title .. '] ' .. tostring(attach))
+        -- The 3D preview of the players, NPCs and zombies: the lib's viewport with this page's ESP drawn over a model.
+        if spec.preview then
+            local shot = sub:CreateGroupbox({ Name = 'Preview', Side = 'Right' })
+            local view = shot:CreateViewport({ Name = spec.title, Desc = 'The ESP of this page, on the nearest one in the game', Model = 'Avatar', Height = 200, SpinSpeed = 20 })
+            local okView, attach = pcall(function() return esp:AttachPreview(view) end)
+            if okView then
+                previews[#previews + 1] = { spec = spec, attach = attach, view = view, shown = 'Avatar' }
+            else
+                warn('[ESP preview ' .. spec.title .. '] ' .. tostring(attach))
+            end
         end
 
         local main = sub:CreateGroupbox({ Name = spec.title, Side = 'Left' })
@@ -2233,7 +2167,12 @@ do
         if spec.key == 'player' then
             main:CreateToggle({ Name = 'Hide teammates', CurrentValue = false, Flag = 'esp_player_hideteam', Callback = forceScan })
             main:CreateColorPicker({ Name = 'Ally colour', Color = esp.Players.AllyColor, Flag = 'esp_player_ally', Callback = forceScan })
-            main:CreateToggle({ Name = 'Show dead in grey', CurrentValue = false, Flag = 'esp_player_dead', Callback = forceScan })
+        end
+        -- Show dead: the dead of this kind stay on, in the dead colour. The same switch and colour on the players, NPCs and zombies.
+        if spec.dead then
+            local dead = main:CreateToggle({ Name = 'Show dead', CurrentValue = false, Flag = flag .. '_dead', Callback = forceScan })
+            local deadOpts = main:DependencyBox({ Depends = dead, Value = true })
+            deadOpts:CreateColorPicker({ Name = 'Dead colour', Color = Color3.fromRGB(120, 120, 120), Flag = flag .. '_deadcolor', Callback = forceScan })
         end
 
         local text = sub:CreateGroupbox({ Name = 'Text', Side = 'Left' })
@@ -2381,6 +2320,8 @@ do
         return {
             on = read(f .. '_on') == true,
             color = read(f .. '_color') or spec.color,
+            showDead = spec.dead == true and read(f .. '_dead') == true,
+            deadColor = read(f .. '_deadcolor') or Color3.fromRGB(120, 120, 120),
             maxDist = tonumber(read(f .. '_dist')) or 5000,
             -- The text
             name = read(f .. '_name') ~= false,
@@ -2436,11 +2377,11 @@ do
         }
     end
 
-    -- Everything that should have an ESP object right now: model -> { name, kind, actor? }.
+    -- Everything that should have an ESP object right now: model -> { name, kind, alive, ally?, actor? }. The dead of the
+    -- players, NPCs and zombies are in it only while their page's Show dead is on.
     local function espWanted()
         local wanted = {}
         local hideAllies = read('esp_player_hideteam') == true
-        local showDead = read('esp_player_dead') == true
         Combat.Sync()
         for _, actor in ipairs(Combat.actors or {}) do
             local kind = Combat.Kind(actor)
@@ -2451,20 +2392,16 @@ do
                     local owner = actor.Owner
                     local ally = Combat.IsTeammate(actor)
                     if cfgOf.player.on and typeof(owner) == 'Instance' and owner:IsA('Player')
-                        and (alive or showDead) and not (hideAllies and ally) then
+                        and (alive or cfgOf.player.showDead) and not (hideAllies and ally) then
                         local name = owner.DisplayName ~= '' and owner.DisplayName or owner.Name
                         wanted[model] = { name = name, kind = 'player', alive = alive, ally = ally, actor = actor }
                     end
-                elseif not alive then
-                    if cfgOf.corpse.on then
-                        wanted[model] = { name = 'Corpse: ' .. (actor.Zombie and 'Zombie' or 'NPC'), kind = 'corpse' }
-                    end
                 elseif kind == 'Zombies' then
-                    if cfgOf.zombie.on then
-                        wanted[model] = { name = (model.Name:gsub('^AI_', ''):gsub('_+', ' ')), kind = 'zombie', actor = actor }
+                    if cfgOf.zombie.on and (alive or cfgOf.zombie.showDead) then
+                        wanted[model] = { name = (model.Name:gsub('^AI_', ''):gsub('_+', ' ')), kind = 'zombie', alive = alive, actor = actor }
                     end
-                elseif cfgOf.npc.on then
-                    wanted[model] = { name = tostring(actor.DisplayName or model.Name), kind = 'npc', actor = actor }
+                elseif cfgOf.npc.on and (alive or cfgOf.npc.showDead) then
+                    wanted[model] = { name = tostring(actor.DisplayName or model.Name), kind = 'npc', alive = alive, actor = actor }
                 end
             end
         end
@@ -2480,12 +2417,10 @@ do
         return wanted
     end
 
-    -- Players use the ally colour for teammates and grey when dead; every other kind uses its page colour.
+    -- A dead one takes its kind's dead colour, a teammate the ally colour, and every other one its page colour.
     local function colourFor(want, cfg)
-        if want.kind == 'player' then
-            if not want.alive then return Color3.fromRGB(120, 120, 120) end
-            if want.ally then return read('esp_player_ally') or esp.Players.AllyColor end
-        end
+        if want.alive == false then return cfg.deadColor end
+        if want.kind == 'player' and want.ally then return read('esp_player_ally') or esp.Players.AllyColor end
         return cfg.color
     end
 
@@ -2809,43 +2744,52 @@ do
         end
     end
 
-    -- The preview shows the kind's own model: the nearest live NPC, zombie, player or corpse the game has. The lib clones it
-    -- and the ESP follows the copy. Until the game has one, the preview shows the avatar and its caption says so. The
-    -- preview's ESP is styled from its page on each scan, and drawn only while the menu is open.
-    local previewNames = { player = 'Player', npc = 'NPC', zombie = 'Zombie', corpse = 'Corpse' }
-    local previewWords = { player = 'player', npc = 'NPC', zombie = 'zombie', corpse = 'corpse' }
+    -- The preview shows the kind's own model: the nearest player, NPC or zombie the game has, a live one before a dead one.
+    -- The lib clones it and the ESP follows the copy. Without one, a zombie shows the game's zombie model and a player or
+    -- NPC shows your character, and the caption says which. The preview's ESP is styled from its page on each scan, and
+    -- drawn only while the menu is open.
+    local previewNames = { player = 'Player', npc = 'NPC', zombie = 'Zombie' }
+    local previewWords = { player = 'player', npc = 'NPC', zombie = 'zombie' }
     local previewWarned = false
 
     -- The preview kind of an actor, by the same rule the scan uses for the objects. Nil when the actor is not one.
     local function previewKindOf(actor)
         local kind = Combat.Kind(actor)
-        if kind == nil then return nil end
         if kind == 'Players' then return 'player' end
-        if not Combat.IsAlive(actor) then return 'corpse' end
         if kind == 'Zombies' then return 'zombie' end
-        return 'npc'
+        if kind == 'NPCs' then return 'npc' end
+        return nil
     end
 
-    -- The name a preview shows for its pick, or the kind's name when there is no pick.
-    local function previewNameOf(kind, pick)
-        if pick == nil then return previewNames[kind] end
-        local actor, model = pick.actor, pick.model
+    -- The game's zombie model, the template the zombies are cloned from. Nil when the game does not have it.
+    local function previewTemplate()
+        local node = game:GetService('ReplicatedStorage')
+        for _, name in ipairs({ 'Assets', 'Models', 'Character', 'Zombie' }) do
+            node = node and node:FindFirstChild(name)
+        end
+        if typeof(node) == 'Instance' and node:IsA('Model') and node.Parent ~= nil then
+            return node
+        end
+        return nil
+    end
+
+    -- The name an actor gets on its ESP, the same name the scan gives it.
+    local function previewLabelOf(kind, actor)
+        local model = actor.Character
         if kind == 'player' then
             local owner = actor.Owner
             if typeof(owner) == 'Instance' and owner:IsA('Player') then
                 return owner.DisplayName ~= '' and owner.DisplayName or owner.Name
             end
+            return previewNames.player
         elseif kind == 'zombie' then
             return (model.Name:gsub('^AI_', ''):gsub('_+', ' '))
-        elseif kind == 'npc' then
-            return tostring(actor.DisplayName or model.Name)
-        elseif kind == 'corpse' then
-            return 'Corpse: ' .. (actor.Zombie and 'Zombie' or 'NPC')
         end
-        return previewNames[kind]
+        return tostring(actor.DisplayName or model.Name)
     end
 
-    -- The nearest actor of a kind to the local character. Players count alive ones first. Nil when the game has none.
+    -- The stand-in for a kind: the nearest actor of it to the local character, a live one before a dead one. Without an
+    -- actor, a zombie shows the game's zombie model and the other kinds nothing. A pick is { actor?, model, label, dead }.
     local function previewPick(kind)
         local localPlayer = game:GetService('Players').LocalPlayer
         local character = localPlayer and localPlayer.Character
@@ -2859,7 +2803,7 @@ do
                     local ok, position = pcall(function() return model:GetPivot().Position end)
                     score = ok and (position - root.Position).Magnitude or math.huge
                 end
-                if kind == 'player' and not Combat.IsAlive(actor) then
+                if not Combat.IsAlive(actor) then
                     score = score + 100000
                 end
                 if score < bestScore then
@@ -2868,9 +2812,24 @@ do
             end
         end
         if best then
-            return { actor = best, model = best.Character }
+            return { actor = best, model = best.Character, label = previewLabelOf(kind, best), dead = not Combat.IsAlive(best) }
+        end
+        local template = kind == 'zombie' and previewTemplate() or nil
+        if template then
+            return { model = template, label = previewNames.zombie, dead = false }
         end
         return nil
+    end
+
+    -- The caption under the preview: the model's name, or why the preview shows a stand-in.
+    local function previewCaptionOf(kind, pick)
+        if pick == nil then
+            return 'No ' .. previewWords[kind] .. ' in the game yet, showing your character'
+        end
+        if pick.actor == nil then
+            return 'No ' .. previewWords[kind] .. ' spawned yet, showing the game\'s model'
+        end
+        return pick.label .. (pick.dead and ' (dead)' or '')
     end
 
     local function previewSync()
@@ -2878,11 +2837,11 @@ do
         local now = os.clock()
         for _, item in ipairs(previews) do
             local kind = item.spec.key
-            -- Keep the model on show while it is still of this kind. Otherwise take the nearest one the game has, and
-            -- without one the avatar: the search runs at most once a second, so an empty game costs little.
+            -- Keep the pick while its model is still in the game and of this kind. Otherwise look again, at most once a
+            -- second, so an empty game costs little. Until then the preview keeps showing its clone.
             local pick = item.pick
-            local still = pick ~= nil and pick.model.Parent ~= nil and previewKindOf(pick.actor) == kind
-            if not still and (pick ~= nil or now >= (item.nextPick or 0)) then
+            local still = pick ~= nil and pick.actor ~= nil and pick.model.Parent ~= nil and previewKindOf(pick.actor) == kind
+            if not still and now >= (item.nextPick or 0) then
                 item.nextPick = now + 1
                 pick = previewPick(kind)
             end
@@ -2892,11 +2851,18 @@ do
                 if okSet and set == true then
                     item.shown, item.pick = want, pick
                 else
+                    -- The model would not clone: show the avatar, and try the avatar again on the next scan.
                     pick = nil
-                    item.shown, item.pick = 'Avatar', nil
-                    pcall(function() item.view:SetModel('Avatar') end)
+                    item.shown, item.pick = nil, nil
+                    local okAvatar, avatar = pcall(function() return item.view:SetModel('Avatar') end)
+                    if okAvatar and avatar == true then
+                        item.shown = 'Avatar'
+                    end
                 end
-                local caption = pick and previewNameOf(kind, pick) or ('Avatar: no ' .. previewWords[kind] .. ' in the game yet')
+            end
+            local caption = previewCaptionOf(kind, pick)
+            if caption ~= item.caption then
+                item.caption = caption
                 pcall(function() item.view:SetCaption(caption) end)
             end
             local object = item.attach and item.attach.Object
@@ -2907,11 +2873,10 @@ do
                 end
             end
             if object and not object.Deleted and cfgOf[kind] then
-                local actor = item.pick and item.pick.actor or nil
-                local label = previewNameOf(kind, item.pick)
+                local label = pick and pick.label or previewNames[kind]
                 object.CurrentSettings.Name = label
                 object.CurrentSettings.Visible = open
-                applyStyle(object, { kind = kind, name = label, alive = actor == nil or Combat.IsAlive(actor), ally = false, actor = actor })
+                applyStyle(object, { kind = kind, name = label, alive = not (pick and pick.dead), ally = false, actor = pick and pick.actor or nil })
             end
         end
     end
