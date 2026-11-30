@@ -2218,10 +2218,10 @@ do
 
         -- The 3D preview: the lib's viewport with this page's ESP drawn over a model. The model is the built-in avatar.
         local shot = sub:CreateGroupbox({ Name = 'Preview', Side = 'Right' })
-        local view = shot:CreateViewport({ Name = spec.title, Desc = 'The ESP of this page, on a model', Model = 'Avatar', Height = 200, SpinSpeed = 20 })
+        local view = shot:CreateViewport({ Name = spec.title, Desc = 'The ESP of this page, on the nearest one in the game', Model = 'Avatar', Height = 200, SpinSpeed = 20 })
         local okView, attach = pcall(function() return esp:AttachPreview(view) end)
         if okView then
-            previews[#previews + 1] = { spec = spec, attach = attach }
+            previews[#previews + 1] = { spec = spec, attach = attach, view = view, shown = 'Avatar' }
         else
             warn('[ESP preview ' .. spec.title .. '] ' .. tostring(attach))
         end
@@ -2809,12 +2809,96 @@ do
         end
     end
 
-    -- The previews follow their page on every scan: the name, the look and the visibility. They are drawn only while the
-    -- menu is open, so a closed menu costs nothing.
+    -- The preview shows the kind's own model: the nearest live NPC, zombie, player or corpse the game has. The lib clones it
+    -- and the ESP follows the copy. Until the game has one, the preview shows the avatar and its caption says so. The
+    -- preview's ESP is styled from its page on each scan, and drawn only while the menu is open.
     local previewNames = { player = 'Player', npc = 'NPC', zombie = 'Zombie', corpse = 'Corpse' }
+    local previewWords = { player = 'player', npc = 'NPC', zombie = 'zombie', corpse = 'corpse' }
+    local previewWarned = false
+
+    -- The preview kind of an actor, by the same rule the scan uses for the objects. Nil when the actor is not one.
+    local function previewKindOf(actor)
+        local kind = Combat.Kind(actor)
+        if kind == nil then return nil end
+        if kind == 'Players' then return 'player' end
+        if not Combat.IsAlive(actor) then return 'corpse' end
+        if kind == 'Zombies' then return 'zombie' end
+        return 'npc'
+    end
+
+    -- The name a preview shows for its pick, or the kind's name when there is no pick.
+    local function previewNameOf(kind, pick)
+        if pick == nil then return previewNames[kind] end
+        local actor, model = pick.actor, pick.model
+        if kind == 'player' then
+            local owner = actor.Owner
+            if typeof(owner) == 'Instance' and owner:IsA('Player') then
+                return owner.DisplayName ~= '' and owner.DisplayName or owner.Name
+            end
+        elseif kind == 'zombie' then
+            return (model.Name:gsub('^AI_', ''):gsub('_+', ' '))
+        elseif kind == 'npc' then
+            return tostring(actor.DisplayName or model.Name)
+        elseif kind == 'corpse' then
+            return 'Corpse: ' .. (actor.Zombie and 'Zombie' or 'NPC')
+        end
+        return previewNames[kind]
+    end
+
+    -- The nearest actor of a kind to the local character. Players count alive ones first. Nil when the game has none.
+    local function previewPick(kind)
+        local localPlayer = game:GetService('Players').LocalPlayer
+        local character = localPlayer and localPlayer.Character
+        local root = character and (character:FindFirstChild('HumanoidRootPart') or character.PrimaryPart)
+        local best, bestScore = nil, math.huge
+        for _, actor in ipairs(Combat.actors or {}) do
+            local model = actor.Character
+            if typeof(model) == 'Instance' and model.Parent ~= nil and previewKindOf(actor) == kind then
+                local score = 0
+                if root then
+                    local ok, position = pcall(function() return model:GetPivot().Position end)
+                    score = ok and (position - root.Position).Magnitude or math.huge
+                end
+                if kind == 'player' and not Combat.IsAlive(actor) then
+                    score = score + 100000
+                end
+                if score < bestScore then
+                    best, bestScore = actor, score
+                end
+            end
+        end
+        if best then
+            return { actor = best, model = best.Character }
+        end
+        return nil
+    end
+
     local function previewSync()
         local open = Combat.MenuOpen() == true
+        local now = os.clock()
         for _, item in ipairs(previews) do
+            local kind = item.spec.key
+            -- Keep the model on show while it is still of this kind. Otherwise take the nearest one the game has, and
+            -- without one the avatar: the search runs at most once a second, so an empty game costs little.
+            local pick = item.pick
+            local still = pick ~= nil and pick.model.Parent ~= nil and previewKindOf(pick.actor) == kind
+            if not still and (pick ~= nil or now >= (item.nextPick or 0)) then
+                item.nextPick = now + 1
+                pick = previewPick(kind)
+            end
+            local want = pick and pick.model or 'Avatar'
+            if want ~= item.shown then
+                local okSet, set = pcall(function() return item.view:SetModel(want) end)
+                if okSet and set == true then
+                    item.shown, item.pick = want, pick
+                else
+                    pick = nil
+                    item.shown, item.pick = 'Avatar', nil
+                    pcall(function() item.view:SetModel('Avatar') end)
+                end
+                local caption = pick and previewNameOf(kind, pick) or ('Avatar: no ' .. previewWords[kind] .. ' in the game yet')
+                pcall(function() item.view:SetCaption(caption) end)
+            end
             local object = item.attach and item.attach.Object
             if object ~= item.object then
                 item.object = object
@@ -2822,10 +2906,12 @@ do
                     hookObject(object)
                 end
             end
-            if object and not object.Deleted and cfgOf[item.spec.key] then
-                object.CurrentSettings.Name = previewNames[item.spec.key] or item.spec.title
+            if object and not object.Deleted and cfgOf[kind] then
+                local actor = item.pick and item.pick.actor or nil
+                local label = previewNameOf(kind, item.pick)
+                object.CurrentSettings.Name = label
                 object.CurrentSettings.Visible = open
-                applyStyle(object, { kind = item.spec.key, name = item.spec.title, alive = true, ally = false })
+                applyStyle(object, { kind = kind, name = label, alive = actor == nil or Combat.IsAlive(actor), ally = false, actor = actor })
             end
         end
     end
@@ -2837,7 +2923,11 @@ do
                 espForce = false
                 espNextScan = now + (tonumber(read('esp_obj_scan')) or 0.2)
                 local ok, err = pcall(espSync)
-                pcall(previewSync)
+                local okPreview, errPreview = pcall(previewSync)
+                if not okPreview and not previewWarned then
+                    previewWarned = true
+                    warn('[ESP previews] ' .. tostring(errPreview))
+                end
                 if not ok and not espScanWarned then
                     espScanWarned = true
                     warn('[ESP objects] ' .. tostring(err))
