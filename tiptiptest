@@ -725,7 +725,8 @@ function Combat.AllModules()
         if not have[name] then missing=true;break end
     end
     if missing and now>=(Combat.treeAt or 0) then
-        Combat.treeAt=now+5
+        Combat.treeAt=now+(Combat.treeWait or 5)
+        Combat.treeWait=math.min((Combat.treeWait or 5)*2,30)
         local roots={}
         for _,serviceName in ipairs({"ReplicatedStorage","ReplicatedFirst","StarterPlayer","StarterGui"}) do
             local okService,service=pcall(function() return game:GetService(serviceName) end)
@@ -894,6 +895,8 @@ pcall(function() combatRayParams.CollisionGroup="9" end)
 Combat.VIS_TTL=.1
 Combat.RAY_BUDGET=24
 Combat.HITSCAN_EXTRA=3
+Combat.RANGE_MARGIN=200
+Combat.shotRange=nil
 Combat.rayBudget=Combat.RAY_BUDGET
 Combat.visCache={plain=setmetatable({},{__mode="k"}),glass=setmetatable({},{__mode="k"})}
 Combat.visFilter={}
@@ -1200,19 +1203,28 @@ function Combat.WarnShot(message)
     Combat.shotWarned[message]=true
     warn('[Shot] '..message)
 end
+-- Runs fn with Combat.shotRange set to range, so the GetInfo wrapper extends the reach of the shots fired
+-- inside it. Returns the pcall results, as pcall does.
+function Combat.WithShotRange(range,fn,...)
+    local old=Combat.shotRange
+    if range then Combat.shotRange=range end
+    local result=table.pack(pcall(fn,...))
+    Combat.shotRange=old
+    return table.unpack(result,1,result.n)
+end
 -- Presses and releases the trigger through the game's own input handler, so its rate gate and ammo path
 -- run as they do for a real click. Discharge is the fallback; a mouse click is the last resort.
-function Combat.Discharge(weapon)
+function Combat.Discharge(weapon,range)
     -- The game's cooldown can sit past our RPM pacing. The pacing already holds the rate, so clear it.
     if type(weapon._next)=="number" and weapon._next>os.clock() then weapon._next=0 end
     if type(weapon._discharge)=="function" then
-        local ok,err=pcall(weapon._discharge,weapon,true)
+        local ok,err=Combat.WithShotRange(range,weapon._discharge,weapon,true)
         task.delay(.05,function() pcall(weapon._discharge,weapon,false) end)
         if ok then return true end
         Combat.WarnShot('_discharge: '..tostring(err))
     end
     if type(weapon.Discharge)=="function" then
-        local ok,ret=pcall(weapon.Discharge,weapon)
+        local ok,ret=Combat.WithShotRange(range,weapon.Discharge,weapon)
         if ok and ret~=false then return true end
         Combat.WarnShot('Discharge: '..(ok and 'refused' or tostring(ret)))
     end
@@ -1225,7 +1237,7 @@ function Combat.Shoot()
     local weapon=Combat.Weapon()
     if weapon and weapon._firearm then
         if weapon._reloading or not Combat.HasAmmo(weapon) then return end
-        Combat.Discharge(weapon)
+        Combat.Discharge(weapon,TriggerBotSettings.MaxDistance+Combat.RANGE_MARGIN)
     elseif Combat.IsTouch() or not Combat.MenuOpen() then
         Combat.Fire()
     end
@@ -1281,7 +1293,7 @@ function Combat.RageStep(now)
     if not Combat.HasAmmo(weapon) then return end
     Combat.rageLast=now
     Combat.rageShots=Combat.rageShots+1
-    Combat.Discharge(weapon)
+    Combat.Discharge(weapon,Rage.MaxDistance+Combat.RANGE_MARGIN)
     if Combat.rageShots>=math.max(1,math.floor(tonumber(Rage.BurstSize) or 1)) then
         Combat.rageShots=0
         if not Rage.LockUntilDead then
@@ -1545,11 +1557,11 @@ function Combat.Intercept(origin,point,velocity,speed,compensateDrop)
         if t1>0 and t2>0 then time=math.min(t1,t2)
         elseif t1>0 then time=t1 elseif t2>0 then time=t2 end
     end
-    time=math.clamp(time,0,5)
+    time=math.clamp(time,0,10)
     local aim=point
     for _=1,6 do
         aim=point+velocity*time+Vector3.new(0,compensateDrop and 16.1*time*time or 0,0)
-        time=math.clamp((aim-origin).Magnitude/speed,0,5)
+        time=math.clamp((aim-origin).Magnitude/speed,0,10)
     end
     return aim,time
 end
@@ -1614,7 +1626,7 @@ function Combat.Install()
         end
         if selected and not rageActive and settings.FOVEnabled and not Combat.InFOV(selected.position,settings.FOV) then selected=nil end
         contexts[thread]=selected and {weapon=weapon,target=selected,settings=settings} or nil
-        local result=table.pack(pcall(originalDischarge,weapon,...))
+        local result=table.pack(Combat.WithShotRange(selected and settings.MaxDistance and (settings.MaxDistance+Combat.RANGE_MARGIN) or nil,originalDischarge,weapon,...))
         contexts[thread]=oldContext
         if not result[1] then error(result[2],0) end
         return table.unpack(result,2,result.n)
@@ -1627,6 +1639,18 @@ function Combat.Install()
         end
         return table.unpack(result,1,result.n)
     end
+    -- The game ends a bullet at its caliber range. While a hub shot fires, Combat.shotRange raises the range
+    -- GetInfo returns, so a target inside the distance slider stays reachable.
+    local bullets=Combat.bulletService
+    if bullets and type(bullets.GetInfo)=="function" and not Combat.origGetInfo then
+        Combat.origGetInfo=bullets.GetInfo
+        bullets.GetInfo=function(self,caliber,barrel)
+            local velocity,drop,range=Combat.origGetInfo(self,caliber,barrel)
+            local want=Combat.shotRange
+            if want and (type(range)~="number" or want>range) then range=want end
+            return velocity,drop,range
+        end
+    end
     class.Discharge=discharge
     class.GetMuzzleCFrame=muzzle
     Combat.installed=true;Combat.hookState="Local firearm adapter ready"
@@ -1634,6 +1658,7 @@ function Combat.Install()
     Combat.Unhook=function()
         if class.Discharge==discharge then class.Discharge=rawDischarge end
         if class.GetMuzzleCFrame==muzzle then class.GetMuzzleCFrame=rawMuzzle end
+        if Combat.origGetInfo and Combat.bulletService then Combat.bulletService.GetInfo=Combat.origGetInfo;Combat.origGetInfo=nil end
         Combat.installed=false
     end
     return true
@@ -2180,7 +2205,10 @@ do
         text:CreateToggle({ Name = 'Distance', CurrentValue = true, Flag = flag .. '_distext', Callback = forceScan })
         text:CreateToggle({ Name = 'Distance in metres', CurrentValue = true, Flag = flag .. '_metres', Callback = forceScan })
         text:CreateToggle({ Name = 'Speed', CurrentValue = false, Flag = flag .. '_speed', Callback = forceScan })
-        text:CreateToggle({ Name = 'Held item', CurrentValue = false, Flag = flag .. '_tool', Callback = forceScan })
+        -- Held item is the Players page's own switch: NPCs, zombies and vehicles carry nothing worth naming.
+        if spec.key == 'player' then
+            text:CreateToggle({ Name = 'Held item', CurrentValue = false, Flag = flag .. '_tool', Callback = forceScan })
+        end
         text:CreateToggle({ Name = 'Text scales with the box', CurrentValue = true, Flag = flag .. '_dyn', Callback = forceScan })
         text:CreateSlider({ Name = 'Text size', Range = { 10, 24 }, Increment = 1, CurrentValue = 16, Flag = flag .. '_textsize', Callback = forceScan })
         if spec.health then
@@ -2328,7 +2356,7 @@ do
             distText = read(f .. '_distext') ~= false,
             metres = read(f .. '_metres') ~= false,
             speed = read(f .. '_speed') == true,
-            tool = read(f .. '_tool') == true,
+            tool = spec.key == 'player' and read(f .. '_tool') == true,
             dynText = read(f .. '_dyn') ~= false,
             textSize = tonumber(read(f .. '_textsize')) or 16,
             hpText = spec.health and read(f .. '_hptext') == true,
@@ -2381,6 +2409,12 @@ do
     -- players, NPCs and zombies are in it only while their page's Show dead is on.
     local function espWanted()
         local wanted = {}
+        -- No page on: nothing would be drawn, so the game's actors are not scanned at all.
+        local anyOn = false
+        for _, spec in ipairs(kinds) do
+            if cfgOf[spec.key] and cfgOf[spec.key].on then anyOn = true end
+        end
+        if not anyOn then return wanted end
         local hideAllies = read('esp_player_hideteam') == true
         Combat.Sync()
         for _, actor in ipairs(Combat.actors or {}) do
@@ -2632,6 +2666,33 @@ do
         end
     end
 
+    -- The item a player holds, read the way the game's own ESP reads it: the equipped slot's item, named by its hero or
+    -- LOD model, or else by its item name. An empty slot is Unarmed. A Tool in the character is the fallback.
+    local function heldItemOf(actor)
+        if type(actor) ~= 'table' then return nil end
+        local ok, name = pcall(function()
+            local slots = actor._inventory
+            if type(slots) ~= 'table' then return nil end
+            local item = slots[actor._equipped]
+            if item == nil then return 'Unarmed' end
+            local model = item._heroModel or item._lodModel
+            if typeof(model) == 'Instance' then
+                return (model.Name:gsub('^AI_', ''))
+            end
+            local base = item._item and item._item.Name
+            if type(base) == 'string' then
+                return (base:gsub('^FirearmPrimary', ''):gsub('^AI_', ''))
+            end
+            return nil
+        end)
+        if ok and type(name) == 'string' and name ~= '' then
+            return name
+        end
+        local character = actor.Character
+        local tool = typeof(character) == 'Instance' and character:FindFirstChildOfClass('Tool')
+        return tool and tool.Name or nil
+    end
+
     -- Writes the kind's page onto one object. The lib draws the object from these values.
     local function applyStyle(object, want)
         local cfg = cfgOf[want.kind]
@@ -2641,6 +2702,9 @@ do
         s.Color = color
         s.MaxDistance = cfg.maxDist
         s.TextSize = cfg.textSize
+        -- The name, with the item a player holds after it while Held item is on. The lib reads the name on every frame.
+        local held = cfg.tool and want.kind == 'player' and heldItemOf(want.actor) or nil
+        s.Name = held and (tostring(want.name) .. ' [' .. held .. ']') or tostring(want.name)
         -- Players, NPCs and zombies keep their health on their actor, which the lib reads through ESP.Adapter.Health.
         object.Actor = want.actor
         -- The switches the lib reads while it draws this object (see GATED), with the kind's own values.
@@ -2650,7 +2714,7 @@ do
             Meters = cfg.metres,
             DynamicText = cfg.dynText,
             Speed = cfg.speed,
-            ShowTool = cfg.tool,
+            ShowTool = false,
             HealthText = cfg.hpText,
             DamageText = cfg.dmg,
             HeadDots = cfg.head,
@@ -2791,6 +2855,8 @@ do
     -- The stand-in for a kind: the nearest actor of it to the local character, a live one before a dead one. Without an
     -- actor, a zombie shows the game's zombie model and the other kinds nothing. A pick is { actor?, model, label, dead }.
     local function previewPick(kind)
+        -- With every page off the scan does not run, so take a fresh look at the game's actors before picking.
+        Combat.Sync()
         local localPlayer = game:GetService('Players').LocalPlayer
         local character = localPlayer and localPlayer.Character
         local root = character and (character:FindFirstChild('HumanoidRootPart') or character.PrimaryPart)
@@ -2832,6 +2898,13 @@ do
         return pick.label .. (pick.dead and ' (dead)' or '')
     end
 
+    -- The viewport waits up to five seconds for a character when it is asked for the avatar, so the avatar is asked for
+    -- only while a character is in the game.
+    local function characterReady()
+        local localPlayer = game:GetService('Players').LocalPlayer
+        return localPlayer ~= nil and localPlayer.Character ~= nil
+    end
+
     local function previewSync()
         local open = Combat.MenuOpen() == true
         local now = os.clock()
@@ -2846,17 +2919,21 @@ do
                 pick = previewPick(kind)
             end
             local want = pick and pick.model or 'Avatar'
-            if want ~= item.shown then
+            local ready = typeof(want) == 'Instance' or characterReady()
+            if want ~= item.shown and ready and now >= (item.nextSet or 0) then
                 local okSet, set = pcall(function() return item.view:SetModel(want) end)
                 if okSet and set == true then
                     item.shown, item.pick = want, pick
                 else
-                    -- The model would not clone: show the avatar, and try the avatar again on the next scan.
+                    -- The model would not clone: show the avatar, and try again in a second rather than on every scan.
+                    item.nextSet = now + 1
                     pick = nil
                     item.shown, item.pick = nil, nil
-                    local okAvatar, avatar = pcall(function() return item.view:SetModel('Avatar') end)
-                    if okAvatar and avatar == true then
-                        item.shown = 'Avatar'
+                    if characterReady() then
+                        local okAvatar, avatar = pcall(function() return item.view:SetModel('Avatar') end)
+                        if okAvatar and avatar == true then
+                            item.shown = 'Avatar'
+                        end
                     end
                 end
             end
@@ -4848,7 +4925,8 @@ do
     Gun.UpdateTune=function() baseUpdate();local me=actor();applyGun(Combat.Weapon()) end
     function X.Frame()
         if not X.modulesResolved and os.clock()>=X.nextScan then
-            X.nextScan=os.clock()+3
+            X.nextScan=os.clock()+(X.scanWait or 3)
+            X.scanWait=math.min((X.scanWait or 3)*2,30)
             for _,module in ipairs(getloadedmodules()) do
                 local install=installers[module.Name]
                 if install and not X.classes[module.Name] then
