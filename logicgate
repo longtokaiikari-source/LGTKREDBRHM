@@ -1,7 +1,12 @@
--- melee tp aura + HawkTokaiLib ui (executor, needs getgc and game:HttpGet)
+-- melee tp kill, far + packet hits + HawkTokaiLib ui (executor, needs getgc and game:HttpGet)
+-- hits are the two InventoryAction packets MeleeInventory._use sends, no local Action and no local raycast:
+--   Slash  : FireServer("InventoryAction", "Slash", n)            n = math.random(1, 3), like _use
+--   Impact : FireServer("InventoryAction", "Impact", pos, UID, partName), sent Delay after the slash
+-- far targets: BlockService only keeps the map near the camera focus, so a TP far away can land on nothing.
+--   the spot has to have ground under it before we hit. no ground within STREAM_WAIT means skip the target.
 -- lib     : longtokaiikari-source/HawkTokaiLib at commit f3e9f15 (Source.luau and addons/Config.luau, reviewed)
--- icons   : Footagesus/Icons at commit 46d30c1, the lib loads it when the window opens. pinned here, data-only file
--- skipped : Loader.luau (junkie key gate, and the egg kicks the player), RunProtected, Home (Home calls ipinfo.io)
+-- icons   : Footagesus/Icons at commit 46d30c1, data-only file
+-- skipped : Loader.luau, RunProtected, Home (Home calls ipinfo.io)
 
 local LIB_REF = "f3e9f15c2aac1c6227cf0cb43ff5c390a15c9470"
 local ICONS_REF = "46d30c19ba7bc601d6ec794a48dc3a89568b1eec"
@@ -11,7 +16,6 @@ local LIB = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLi
 -- shared.import is nil after boot (Flux_client.lua), so the objects are found in memory
 --   ClientService : has Clients + SquadChanged, .Replicator is the ReplicatorService instance
 --   Network       : has _events + _functions + _key, FireServer / FireUnreliableServer
---   Enums         : the Enum module, ActionType + CharacterHeightState
 local function find(pred)
 	for _, v in pairs(getgc(true)) do
 		if type(v) == "table" and pred(v) then
@@ -26,34 +30,32 @@ end)
 local Network = find(function(t)
 	return rawget(t, "_events") ~= nil and rawget(t, "_functions") ~= nil and rawget(t, "_key") ~= nil
 end)
-local Enums = find(function(t)
-	return rawget(t, "ActionType") ~= nil and rawget(t, "CharacterHeightState") ~= nil
-end)
 
-if not (ClientService and Network and Enums) then
+if not (ClientService and Network) then
 	warn("[melee tp] missing live objects. ClientService=" .. tostring(ClientService ~= nil)
-		.. " Network=" .. tostring(Network ~= nil) .. " Enums=" .. tostring(Enums ~= nil))
+		.. " Network=" .. tostring(Network ~= nil))
 	return
 end
 
-local INVENTORY = Enums.ActionType.Inventory
 local function v3t(v)
 	return { v.X, v.Y, v.Z } -- same as ReplicatedStorage/Shared/Utils/vector3toTable
 end
 
 -- ============================================================ settings the ui writes
-local TP_RANGE = 120      -- max distance to a target we TP to, studs
+local TP_RANGE = 1000     -- how far we look for a target and TP to it, studs
 local REACH = 4.5         -- keep under Melee.lua Reach for your weapon
-local SWING_DELAY = 0.25  -- Melee.lua Delay, slash to impact
-local SWING_TIME = 1      -- Melee.lua Time, slash to next slash
+local SWING_DELAY = 0.25  -- Melee.lua Delay: slash to impact
+local SWING_TIME = 0.5    -- seconds from one slash to the next, never below SWING_DELAY in effect
 local SETTLE = 0.1        -- after a TP, let the exposed position land before the slash
+local STREAM_WAIT = 2     -- seconds to wait for ground under a far TP spot before skipping the target
 local RETURN_HOME = true  -- TP back to the start spot when no target is left
 
 -- ============================================================ state
 local running = false
 local active = 0          -- generation id, a stale loop exits when it no longer matches
 local home = nil          -- CFrame to return to
-local phase = "Off"       -- Off / Idle / Hit / Blocked / NoMelee, read by the status line
+local phase = "Off"       -- Off / Idle / Hit / Blocked / NoMelee / Skip, read by the status line
+local skip = {}           -- actor uid -> os.clock() until which it is ignored (no ground under it)
 
 local function getLocal()
 	local rep = ClientService.Replicator
@@ -64,7 +66,8 @@ local function getLocal()
 end
 
 local function blocked(me, ctrl)
-	return me.Seat or me.Downed or me.Swimming or me.Locked or me.Forced or ctrl.Goal ~= nil
+	-- MeleeInventory._use does not swing while Sprinting or Locked either
+	return me.Seat or me.Downed or me.Swimming or me.Locked or me.Forced or me.Sprinting or ctrl.Goal ~= nil
 end
 
 local function holdingMelee(me)
@@ -102,39 +105,96 @@ local function standCF(me, pos)
 	return CFrame.lookAt(base + flat.Unit * (REACH - 1), base)
 end
 
-local function nearest(rep, here)
-	local best, bestD = nil, TP_RANGE
+-- raycast params that ignore our own character. other characters still block the line, like they block a real hit
+local function losParams(me)
+	local p = RaycastParams.new()
+	p.FilterType = Enum.RaycastFilterType.Exclude
+	p.FilterDescendantsInstances = me.Character and { me.Character } or {}
+	return p
+end
+
+-- the head is the hit part. the game only ever sends a part that is a child of the actor's Character
+local function headOf(actor)
+	local head = actor.Parts and actor.Parts.Head
+	if head and head:IsA("BasePart") then
+		return head
+	end
+end
+
+local function visible(origin, head, params, character)
+	local hit = workspace:Raycast(origin, head.Position - origin, params)
+	return hit == nil or hit.Instance:IsDescendantOf(character)
+end
+
+local function groundUnder(pos, params)
+	return workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -80, 0), params) ~= nil
+end
+
+-- TP to cf, then make sure there is ground under it. far away the map may not be streamed in yet,
+-- so hold the spot (TP again every 0.1s, that also resets gravity) until ground shows up or STREAM_WAIT runs out
+local function moveTo(rep, me, ctrl, cf)
+	local params = losParams(me)
+	tpTo(rep, me, ctrl, cf)
+	local started = os.clock()
+	while not groundUnder(cf.Position, params) do
+		if os.clock() - started > STREAM_WAIT then
+			return false
+		end
+		task.wait(0.1)
+		tpTo(rep, me, ctrl, cf)
+	end
+	return true
+end
+
+-- targets already in reach come first (no TP). then the nearest one within TP_RANGE with a clear line to its head.
+-- the 12 nearest are checked, the first one that passes wins
+local function pick(rep, me)
+	local here = me.SimulatedPosition
+	local params = losParams(me)
+	local now = os.clock()
+	local list = {}
 	for uid, actor in pairs(rep.Actors) do
-		if actor ~= rep.LocalActor and actor.Alive then
+		if actor ~= rep.LocalActor and actor.Alive and (skip[uid] or 0) < now then
 			local pos = rep:GetActorPosition(uid)
 			if pos then
 				local d = (pos - here).Magnitude
-				if d <= bestD then
-					best, bestD = { uid = uid, pos = pos }, d
+				if d <= TP_RANGE then
+					list[#list + 1] = { uid = uid, actor = actor, pos = pos, dist = d, inReach = d <= REACH - 0.5 }
 				end
 			end
 		end
 	end
-	return best
+	table.sort(list, function(a, b)
+		if a.inReach ~= b.inReach then
+			return a.inReach
+		end
+		return a.dist < b.dist
+	end)
+
+	for i = 1, math.min(#list, 12) do
+		local c = list[i]
+		local head = headOf(c.actor)
+		if head and c.actor.Character then
+			local cf = standCF(me, c.pos)
+			local origin = (c.inReach and here or cf.Position) + Vector3.new(0, 2.5, 0)
+			if visible(origin, head, params, c.actor.Character) then
+				c.head, c.cf = head, cf
+				return c
+			end
+		end
+	end
+	return nil
 end
 
-local function swing(rep, me, uid)
-	local n = math.random(1, 3)
-	-- same calls MeleeInventory._use makes
-	me:Action(INVENTORY, "Slash", n)
-	Network:FireServer("InventoryAction", "Slash", n)
+-- the packets MeleeInventory._use sends for one hit: Slash, then Impact after Delay
+local function packetHit(actor)
+	Network:FireServer("InventoryAction", "Slash", math.random(1, 3))
 
 	task.wait(SWING_DELAY)
 
-	-- the Impact raycast starts from our CFrame (the TP spot) and aims at the target's latest ServerPosition
-	local pos = rep:GetActorPosition(uid)
-	if not pos then return end
-	local delta = pos - me.SimulatedPosition
-	if delta.Magnitude < 0.01 then return end
-	local hitPos, hitInfo, partName = me:Action(INVENTORY, "Impact", delta.Unit * REACH)
-	if hitPos then
-		Network:FireServer("InventoryAction", "Impact", v3t(hitPos), hitInfo, partName)
-	end
+	local head = headOf(actor)
+	if not head or not actor.Alive then return end
+	Network:FireServer("InventoryAction", "Impact", v3t(head.Position), actor.UID, head.Name)
 end
 
 -- one step of the loop. returns how long to wait before the next step
@@ -153,20 +213,26 @@ local function cycle()
 		return 0.5
 	end
 
-	local t = nearest(rep, me.SimulatedPosition)
+	local t = pick(rep, me)
 	if t then
 		phase = "Hit"
 		home = home or me.CFrame
-		tpTo(rep, me, ctrl, standCF(me, t.pos))
-		task.wait(SETTLE)
-		swing(rep, me, t.uid)
+		if not t.inReach then
+			if not moveTo(rep, me, ctrl, t.cf) then
+				skip[t.uid] = os.clock() + 5
+				phase = "Skip"
+				return 0.1
+			end
+			task.wait(SETTLE)
+		end
+		packetHit(t.actor)
 		return math.max(0, SWING_TIME - SWING_DELAY)
 	end
 
 	phase = "Idle"
 	if home then
 		if RETURN_HOME then
-			tpTo(rep, me, ctrl, home)
+			moveTo(rep, me, ctrl, home)
 		end
 		home = nil
 	end
@@ -190,7 +256,7 @@ local function run(id)
 	if home and RETURN_HOME then
 		local rep, me, ctrl = getLocal()
 		if rep and not blocked(me, ctrl) then
-			pcall(tpTo, rep, me, ctrl, home)
+			pcall(moveTo, rep, me, ctrl, home)
 		end
 	end
 	home = nil
@@ -202,6 +268,7 @@ local function setRunning(on)
 	if on then
 		active = active + 1
 		home = nil
+		skip = {}
 		task.spawn(run, active)
 	end
 end
@@ -209,6 +276,7 @@ end
 local function statusText()
 	if not running then return "<Muted>Off</Muted>" end
 	if phase == "Hit" then return "<Success>Hitting</Success>" end
+	if phase == "Skip" then return "<Warning>No ground, skipped</Warning>" end
 	if phase == "Blocked" then return "<Warning>Blocked</Warning>" end
 	if phase == "NoMelee" then return "<Warning>Hold a melee</Warning>" end
 	return "<Muted>Idle</Muted>"
@@ -226,10 +294,10 @@ local Library = loadstring(source)()
 loadstring(game:HttpGet(LIB .. "addons/Config.luau"))()(Library)
 
 local Window = Library:CreateWindow({
-	Name = "Melee TP Aura",
-	LoadingSubtitle = "melee tp",
+	Name = "Melee TP Kill",
+	LoadingSubtitle = "far packet kill",
 	ToggleUIKeybind = "RightControl",
-	ConfigurationSaving = { FolderName = "MeleeTPAura" },
+	ConfigurationSaving = { FolderName = "MeleeTPKill" },
 	Home = false,
 })
 
@@ -240,8 +308,8 @@ local Main = AuraTab:CreateGroupbox({ Name = "Melee TP", Side = "Left" })
 local Timing = AuraTab:CreateGroupbox({ Name = "Timing", Side = "Right" })
 
 local AuraToggle = Main:CreateToggle({
-	Name = "Melee TP aura",
-	Desc = "TP next to the nearest target, then swing",
+	Name = "Melee TP kill",
+	Desc = "in-reach targets first, then TP to the nearest visible one",
 	Flag = "AuraOn",
 	CurrentValue = false,
 	Callback = function(On)
@@ -260,8 +328,9 @@ Main:CreateKeybind({
 
 Main:CreateSlider({
 	Name = "TP range",
-	Range = { 10, 200 },
-	Increment = 5,
+	Desc = "how far a target can be, measured from where you stand",
+	Range = { 10, 1000 },
+	Increment = 10,
 	CurrentValue = TP_RANGE,
 	Suffix = " studs",
 	Flag = "TpRange",
@@ -288,9 +357,9 @@ Main:CreateStatus({
 })
 
 Timing:CreateSlider({
-	Name = "Swing time",
-	Desc = "slash to next slash, Melee.lua Time",
-	Range = { 0.3, 2 },
+	Name = "Cycle time",
+	Desc = "seconds from one slash to the next, Melee.lua Time. faster than the Delay does nothing",
+	Range = { 0.25, 2 },
 	Increment = 0.05,
 	CurrentValue = SWING_TIME,
 	Suffix = " s",
@@ -299,8 +368,8 @@ Timing:CreateSlider({
 })
 
 Timing:CreateSlider({
-	Name = "Swing delay",
-	Desc = "slash to impact, Melee.lua Delay",
+	Name = "Slash to impact",
+	Desc = "seconds between the Slash and Impact packets, Melee.lua Delay",
 	Range = { 0.1, 0.6 },
 	Increment = 0.01,
 	CurrentValue = SWING_DELAY,
@@ -311,13 +380,24 @@ Timing:CreateSlider({
 
 Timing:CreateSlider({
 	Name = "Settle",
-	Desc = "wait after a TP before the slash",
+	Desc = "wait after a TP before the Slash packet",
 	Range = { 0.05, 0.3 },
 	Increment = 0.01,
 	CurrentValue = SETTLE,
 	Suffix = " s",
 	Flag = "Settle",
 	Callback = function(v) SETTLE = v end,
+})
+
+Timing:CreateSlider({
+	Name = "Stream wait",
+	Desc = "how long a far TP waits for the map to load under it before skipping the target",
+	Range = { 0.5, 5 },
+	Increment = 0.5,
+	CurrentValue = STREAM_WAIT,
+	Suffix = " s",
+	Flag = "StreamWait",
+	Callback = function(v) STREAM_WAIT = v end,
 })
 
 Timing:CreateToggle({
@@ -338,8 +418,8 @@ end)
 Window:LoadAutoload()
 
 Window:Notify({
-	Title = "Melee TP",
-	Content = "K toggles the aura. RightControl hides the window.",
+	Title = "Melee TP Kill",
+	Content = "K toggles. Packets only. Far targets wait for the map to load under them.",
 	Type = "Success",
 	Duration = 5,
 })
