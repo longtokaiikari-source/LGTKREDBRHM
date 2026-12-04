@@ -1,25 +1,26 @@
--- melee kill aura, stable Ghost + TP fallback, packet hits, HawkTokaiLib ui (executor, needs getgc and game:HttpGet)
+-- melee kill aura v4, fast + stays in reach. Ghost (body still) + TP fallback, packet hits, HawkTokaiLib ui
+-- executor, needs getgc and game:HttpGet
 --
--- what changed from melee_priority_kill_ui.lua, and why:
---   corpses    : a zombie is dead when Health == nil (ZombieClass.Update sets Alive = false only then, and a corpse can keep
---                Alive = true for a while). an actor is dead when Health <= 0, or its state Dead is set.
---   no jumps   : the ghost (the position the server sees) walks to the target at SPOOF_SPEED studs/s. the body stays still.
---                SPOOF_SPEED = 0 jumps, the old behaviour, which is what the server caught.
---   corrections: the server moves you with ActivateController('Teleport', cf, keepVehicle, revision). that changes
---                TeleportRevision. when it changes, the ghost is dropped, the aura pauses, and after CORRECTION_LIMIT
---                corrections inside 60 seconds the aura stops by itself.
---   hit check  : a target still alive after HIT_LIMIT hits is skipped for a few seconds, the server is not taking the hits.
+-- why the old one stopped after 1-2 kills (from MTC):
+--   Ragdoll.lua puts ragdoll parts in PhysicsGroup.BulletCast, and the melee ray is cast in BulletCast too
+--   (MeleeInventoryReplicator.new: CollisionGroup = BulletCast, ignores the camera and the attacker's Character).
+--   so a corpse between you and the next target blocks the line, exactly like it does in game. the old stand spot was
+--   always on your side of the target, so a corpse in the cluster blocked everything behind it.
+--   this version searches 24 stand spots around the target (12 angles, 2 radii), keeps the ones with ground and a clear
+--   line to the head, and takes the one nearest to where the ghost already is.
 --
--- priority (lowest number first), from the actor the server keeps in sync:
---   0 NPC calling on radio AND spotted you | 1 NPC spotted you | 2 NPC calling on radio | 3 other NPC | 4 player
---   within a tier: nearest to the ghost first.
+-- timing: Time, Delay, Reach, Damage of the weapon you hold, from the Melee config (keyed by the replicator's _build).
+--   AUTO_TIMING off uses the sliders. Time is the slash-to-slash gap, Delay the slash-to-impact gap, same as _use.
 --
--- Ghost mode: the body never moves, only ForceNextPosition is set (every 20ms, the game's tick sends it).
+-- Ghost mode, the body never moves:
 --   SimulatedPosition   : your body
---   ForceNextPosition   : the ghost position. Firmenexposition = the set + send step, Force next position = the tick's consume
---   ServerPosition      : target spot, Replicator:GetActorPosition
---   CharacterController : only read for state (Goal, Seat, Downed...), no Teleport in ghost mode
+--   ForceNextPosition   : the ghost. Firmenexposition = set + send, Force next position = the game's tick consumes it
+--   ServerPosition      : the target's spot, Replicator:GetActorPosition (ServerPosition unless UseClient)
+--   CharacterController : state only (Goal, Seat, Downed...). Teleport only in TP mode
 --   then the packets, same as MeleeInventory._use: Slash, wait Delay, Impact {head pos, actor UID, "Head"}
+--
+-- MULTI_HIT (experimental): one Slash, then an Impact on every other target in reach that is in line. the server may
+--   accept it or ignore the extra Impacts. not verified, server code is not in the dump.
 --
 -- lib     : longtokaiikari-source/HawkTokaiLib at commit f3e9f15 (Source.luau and addons/Config.luau, reviewed)
 -- icons   : Footagesus/Icons at commit 46d30c1, data-only file
@@ -33,6 +34,8 @@ local LIB = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLi
 -- shared.import is nil after boot (Flux_client.lua), so the objects are found in memory
 --   ClientService : has Clients + SquadChanged, .Replicator is the ReplicatorService instance
 --   Network       : has _events + _functions + _key, FireServer / FireUnreliableServer
+--   GameEnum      : the Enum module (ActionType, PhysicsGroup), the same table MeleeInventory uses
+--   MELEE_CFG     : Melee.lua, the table keyed by weapon build (Tomahawk, M9_Bayonet...)
 local function find(pred)
 	for _, v in pairs(getgc(true)) do
 		if type(v) == "table" and pred(v) then
@@ -54,21 +57,31 @@ if not (ClientService and Network) then
 	return
 end
 
+local GameEnum = find(function(t)
+	return rawget(t, "PhysicsGroup") ~= nil and rawget(t, "ActionType") ~= nil
+end)
+local BULLET_GROUP = GameEnum and GameEnum.PhysicsGroup and GameEnum.PhysicsGroup.BulletCast
+local MELEE_CFG = find(function(t)
+	return rawget(t, "M9_Bayonet") ~= nil and rawget(t, "Tomahawk") ~= nil
+end)
+
 local function v3t(v)
 	return { v.X, v.Y, v.Z } -- same as ReplicatedStorage/Shared/Utils/vector3toTable
 end
 
 -- ============================================================ settings the ui writes
-local MODE = "Ghost"          -- "Ghost": stand still, the replicated position walks. "TP": teleport next to the target
+local MODE = "Ghost"          -- "Ghost": stand still, the ghost walks. "TP": teleport next to the target
 local PRIORITY = true         -- rank radio callers and NPCs that spotted you first
 local ATTACK_PLAYERS = true   -- players are targets too, always last
+local AUTO_TIMING = true      -- Time / Delay / Reach / Damage from the weapon's Melee config
+local MULTI_HIT = false       -- experimental: one Slash, Impacts on every target in reach that is in line
 local GHOST_RANGE = 150       -- ghost leash: targets must be this close to your body, studs
 local SPOOF_SPEED = 16        -- studs per second the ghost walks. 0 = jump. ~ a bot's sprint speed in BotPresets
 local TP_RANGE = 1000         -- TP mode: how far we look for a target and TP to it, studs
-local REACH = 4.5             -- keep under Melee.lua Reach for your weapon
-local SWING_DELAY = 0.25      -- Melee.lua Delay: slash to impact
-local SWING_TIME = 0.5        -- seconds from one slash to the next. below SWING_DELAY does nothing
-local SETTLE = 0.12           -- after the ghost arrives or the TP lands, wait before the slash so the position lands first
+local REACH = 4.5             -- manual: keep under Melee.lua Reach for your weapon
+local SWING_DELAY = 0.25      -- manual: slash to impact
+local SWING_TIME = 0.5        -- manual: slash to next slash. below SWING_DELAY does nothing
+local SETTLE = 0.1            -- after the ghost arrives or the TP lands, wait before the slash so the position lands first
 local STREAM_WAIT = 2         -- TP mode: seconds to wait for ground under the TP spot before skipping the target
 local RETURN_HOME = true      -- TP mode: TP back to the start spot when no target is left
 local HIT_LIMIT = 4           -- hits on one target that is still alive: skip it, the server is not taking them
@@ -81,18 +94,18 @@ local Window                  -- assigned below
 local running = false
 local active = 0              -- generation id, a stale loop exits when it no longer matches
 local home = nil              -- TP mode: CFrame to return to
-local phase = "Off"           -- Off / Idle / Walk / Ghost / Hit / Corrected / Paused / Blocked / NoMelee / Skip
+local phase = "Off"           -- Off / Idle / NoLine / Walk / Ghost / Hit / Corrected / Paused / Blocked / NoMelee / Skip
 local lastTag = ""            -- why the current target was picked, for the status line
 local skip = {}               -- actor uid -> os.clock() until which it is ignored
 local hitsOn = {}             -- actor uid -> hits sent that it survived
 local viewPos = nil           -- the ghost: where the server thinks you are. nil = at your body
-local walkGoal = nil         -- where the ghost walks to
+local walkGoal = nil          -- where the ghost walks to
 local walkerAlive = false     -- one walker loop at a time
 local lastRev = nil           -- last TeleportRevision we saw
-local pauseUntil = 0          -- after a correction the aura waits before it spoofs again
-local corrections = {}        -- os.clock() of each correction
 local lastBody = nil          -- ghost mode: the body position last cycle, a jump the body did not make is a server move
 local lastBodyT = 0
+local pauseUntil = 0          -- after a correction the aura waits before it spoofs again
+local corrections = {}        -- os.clock() of each correction
 
 local function getLocal()
 	local rep = ClientService.Replicator
@@ -107,13 +120,26 @@ local function blocked(me, ctrl)
 	return me.Seat or me.Downed or me.Swimming or me.Locked or me.Forced or me.Sprinting or ctrl.Goal ~= nil
 end
 
-local function holdingMelee(me)
+-- the melee you hold (the replicator object, it has Slash and Impact), or nil
+local function heldMelee(me)
 	local held = me._equipped and me._inventory and me._inventory[me._equipped]
-	return held and held.Slash ~= nil and held.Impact ~= nil
+	if held and held.Slash ~= nil and held.Impact ~= nil then
+		return held
+	end
+	return nil
 end
 
--- a corpse is not a target. ZombieClass.Died destroys RootPart, zombies are dead when Health is nil or false (the game's own
--- check in ZombieClass.Update), actors are dead when Health <= 0. the state Dead and _diedPosition are checked too
+-- timing of the weapon in hand: Time, Delay, Reach, Damage from Melee.lua, or the sliders
+local function timingFor(held)
+	local cfg = AUTO_TIMING and MELEE_CFG and held._build and MELEE_CFG[held._build]
+	if cfg and cfg.Time and cfg.Delay and cfg.Reach then
+		return { time = cfg.Time, delay = cfg.Delay, reach = cfg.Reach, damage = cfg.Damage, settle = SETTLE }
+	end
+	return { time = SWING_TIME, delay = SWING_DELAY, reach = REACH, damage = nil, settle = SETTLE }
+end
+
+-- a corpse is not a target. ZombieClass.Died destroys RootPart, zombies are dead when Health is nil or false (the game's
+-- own check in ZombieClass.Update), actors are dead when Health <= 0. the state Dead and _diedPosition are checked too
 local function isDead(actor)
 	if actor.Alive == false then return true end
 	local state = actor.CurrentState
@@ -125,6 +151,15 @@ local function isDead(actor)
 	end
 	local hp = actor.Health
 	return type(hp) == "number" and hp <= 0
+end
+
+-- hits this actor still needs, from its Health and the weapon Damage. zombies carry a limb table, so they get a guess
+local function estHits(actor, damage)
+	local hp = actor.Health
+	if type(hp) == "number" and damage and damage > 0 then
+		return math.max(1, math.ceil(hp / damage))
+	end
+	return actor.Zombie == true and 2 or 3
 end
 
 -- ReplicatorService.Update does: if _lastReplicate < tick() then send ForceNextPosition or SimulatedPosition,
@@ -146,22 +181,19 @@ local function tpTo(rep, me, ctrl, cf)
 	expose(rep, me)
 end
 
--- a spot REACH - 1 from the target on our side, facing them, at their level
-local function standCF(me, pos)
-	local here = me.SimulatedPosition
-	local flat = Vector3.new(here.X - pos.X, 0, here.Z - pos.Z)
-	if flat.Magnitude < 0.01 then
-		flat = Vector3.new(0, 0, 1)
-	end
-	local base = Vector3.new(pos.X, pos.Y, pos.Z)
-	return CFrame.lookAt(base + flat.Unit * (REACH - 1), base)
-end
-
--- raycast params that ignore our own character. other characters still block the line, like they block a real hit
+-- raycast params for line and ground checks, the same as the game's melee ray: our character and the camera are ignored
+-- and the BulletCast group is used, so ragdolled corpses block the line like they do in game
 local function losParams(me)
 	local p = RaycastParams.new()
 	p.FilterType = Enum.RaycastFilterType.Exclude
-	p.FilterDescendantsInstances = me.Character and { me.Character } or {}
+	local ignore = { workspace.CurrentCamera }
+	if me.Character then
+		ignore[#ignore + 1] = me.Character
+	end
+	p.FilterDescendantsInstances = ignore
+	if BULLET_GROUP then
+		p.CollisionGroup = BULLET_GROUP
+	end
 	return p
 end
 
@@ -195,6 +227,30 @@ local function moveTo(rep, me, ctrl, cf)
 		tpTo(rep, me, ctrl, cf)
 	end
 	return true
+end
+
+-- a spot that stands on ground and sees the target's head, around the target at the weapon's reach. the spot nearest
+-- to 'from' that passes wins. nil if every spot is blocked (corpses, walls, no ground)
+local function standFor(pos, head, character, from, reach, params)
+	local base = Vector3.new(pos.X, pos.Y, pos.Z)
+	local cands = {}
+	for _, r in ipairs({ reach - 1, reach - 2.5 }) do
+		if r > 1 then
+			for k = 0, 11 do
+				local a = k * math.pi / 6
+				cands[#cands + 1] = base + Vector3.new(math.cos(a) * r, 0, math.sin(a) * r)
+			end
+		end
+	end
+	table.sort(cands, function(a, b)
+		return (a - from).Magnitude < (b - from).Magnitude
+	end)
+	for _, p in ipairs(cands) do
+		if groundUnder(p, params) and visible(p + Vector3.new(0, 2.5, 0), head, params, character) then
+			return p
+		end
+	end
+	return nil
 end
 
 -- ============================================================ the ghost
@@ -295,10 +351,9 @@ local function tierOf(rep, actor)
 	return 3, ""
 end
 
--- leash: range is measured from the body. order: tier, then distance from the ghost (the server's view).
--- the 12 best are checked for a clear line from their stand spot to the head
-local function pick(rep, me, body, here, range)
-	local params = losParams(me)
+-- leash: range is measured from the body. order: tier, then fewest hits left, then distance from the ghost.
+-- the first 8 that have a stand spot win. returns the target and the full list (for MULTI_HIT)
+local function pick(rep, body, here, range, reach, damage, params)
 	local now = os.clock()
 	local list = {}
 	for uid, actor in pairs(rep.Actors) do
@@ -308,49 +363,66 @@ local function pick(rep, me, body, here, range)
 			if pos and (pos - body).Magnitude <= range then
 				list[#list + 1] = {
 					uid = uid, actor = actor, pos = pos, tier = tier, tag = tag,
-					dist = (pos - here).Magnitude,
+					hits = estHits(actor, damage), dist = (pos - here).Magnitude, head = headOf(actor),
 				}
 			end
 		end
 	end
 	table.sort(list, function(a, b)
-		if a.tier ~= b.tier then
-			return a.tier < b.tier
-		end
+		if a.tier ~= b.tier then return a.tier < b.tier end
+		if a.hits ~= b.hits then return a.hits < b.hits end
 		return a.dist < b.dist
 	end)
 
-	for i = 1, math.min(#list, 12) do
+	for i = 1, math.min(#list, 8) do
 		local c = list[i]
-		local head = headOf(c.actor)
-		if head and c.actor.Character then
-			local cf = standCF(me, c.pos)
-			local origin = cf.Position + Vector3.new(0, 2.5, 0)
-			if visible(origin, head, params, c.actor.Character) then
-				c.head, c.cf = head, cf
-				c.inReach = (c.pos - here).Magnitude <= REACH - 0.5
-				return c
+		if c.head and c.actor.Character then
+			local stand = standFor(c.pos, c.head, c.actor.Character, here, reach, params)
+			if stand then
+				c.stand = stand
+				return c, list
 			end
 		end
 	end
-	return nil
+	return nil, list
 end
 
--- the packets MeleeInventory._use sends for one hit: Slash, then Impact after Delay
-local function packetHit(actor, uid)
+-- MULTI_HIT only: the other targets in reach of 'from' that are in line, at most 3
+local function extrasFor(list, primaryUid, from, reach, params)
+	local out = {}
+	if not MULTI_HIT then return out end
+	for _, c in ipairs(list) do
+		if #out >= 3 then break end
+		if c.uid ~= primaryUid and c.head and c.actor.Character and not isDead(c.actor)
+			and (c.pos - from).Magnitude <= reach - 0.5
+			and visible(from + Vector3.new(0, 2.5, 0), c.head, params, c.actor.Character) then
+			out[#out + 1] = c
+		end
+	end
+	return out
+end
+
+-- one swing, the same packets MeleeInventory._use sends: Slash, wait Delay, Impact on the primary (and the extras)
+local function strike(timing, primary, primaryUid, extras)
 	Network:FireServer("InventoryAction", "Slash", math.random(1, 3))
 
-	task.wait(SWING_DELAY)
+	task.wait(timing.delay)
 
-	local head = headOf(actor)
-	if head and not isDead(actor) then
-		Network:FireServer("InventoryAction", "Impact", v3t(head.Position), actor.UID, head.Name)
+	local head = headOf(primary)
+	if head and not isDead(primary) then
+		Network:FireServer("InventoryAction", "Impact", v3t(head.Position), primary.UID, head.Name)
+	end
+	for _, c in ipairs(extras) do
+		local h = c.head
+		if h and not isDead(c.actor) then
+			Network:FireServer("InventoryAction", "Impact", v3t(h.Position), c.actor.UID, h.Name)
+		end
 	end
 
-	hitsOn[uid] = (hitsOn[uid] or 0) + 1
-	if hitsOn[uid] >= HIT_LIMIT then
-		skip[uid] = os.clock() + 6
-		hitsOn[uid] = nil
+	hitsOn[primaryUid] = (hitsOn[primaryUid] or 0) + 1
+	if hitsOn[primaryUid] >= HIT_LIMIT then
+		skip[primaryUid] = os.clock() + 6
+		hitsOn[primaryUid] = nil
 	end
 end
 
@@ -364,24 +436,20 @@ local function pruneHits(rep)
 	end
 end
 
--- ghost: walk the ghost to the target's stand spot, then Slash and Impact from there
-local function ghostAttack(id, rep, me, t)
-	local params = losParams(me)
-	if not groundUnder(t.cf.Position, params) then
-		skip[t.uid] = os.clock() + 5
-		phase = "Skip"
-		return 0.05
-	end
-
+-- ghost: walk the ghost to a stand spot that sees the head, then the swing from there
+local function ghostAttack(id, rep, me, t, timing, list, params)
 	local body = me.SimulatedPosition
 	if not viewPos then
 		viewPos = body
 	end
 	ensureWalker()
 
-	local dist = (viewPos - t.cf.Position).Magnitude
+	local reachIn = timing.reach - 0.5
+	local stand = t.stand
+	local dist = (viewPos - stand).Magnitude
 	local deadline = os.clock() + (SPOOF_SPEED > 0 and (dist / SPOOF_SPEED + 3) or 2)
 	phase = "Walk"
+	local lastSearch = os.clock()
 	local pos = t.pos
 	while os.clock() < deadline do
 		if not (running and id == active) then
@@ -392,45 +460,65 @@ local function ghostAttack(id, rep, me, t)
 			phase = "Corrected"
 			return 0.5
 		end
+		if not t.actor.Character then
+			phase = "Skip"
+			return 0.05
+		end
 		pos = rep:GetActorPosition(t.uid)
 		if not pos or isDead(t.actor) then
 			phase = "Idle"
 			return 0.05
 		end
-		walkGoal = standCF(me, pos).Position
-		if viewPos and (viewPos - pos).Magnitude <= REACH - 0.5 then
+		if viewPos and (viewPos - pos).Magnitude <= reachIn
+			and visible(viewPos + Vector3.new(0, 2.5, 0), t.head, params, t.actor.Character) then
 			break
 		end
+		-- every half second, look for a spot that sees the head from where the target is now
+		if os.clock() - lastSearch > 0.5 then
+			lastSearch = os.clock()
+			local s = standFor(pos, t.head, t.actor.Character, viewPos, timing.reach, params)
+			if s then
+				stand = s
+			end
+		end
+		walkGoal = stand
 		task.wait(0.05)
 	end
 
-	if not viewPos or (viewPos - pos).Magnitude > REACH - 0.5 then
-		skip[t.uid] = os.clock() + 5
+	if not viewPos or (viewPos - pos).Magnitude > reachIn
+		or not visible(viewPos + Vector3.new(0, 2.5, 0), t.head, params, t.actor.Character) then
+		skip[t.uid] = os.clock() + 2
 		phase = "Skip"
 		return 0.05
 	end
 
 	phase = "Ghost"
-	task.wait(SETTLE)
-	packetHit(t.actor, t.uid)
-	return math.max(0, SWING_TIME - SWING_DELAY)
+	task.wait(timing.settle)
+	local extras = extrasFor(list, t.uid, viewPos, timing.reach, params)
+	strike(timing, t.actor, t.uid, extras)
+	return math.max(0, timing.time - timing.delay)
 end
 
--- TP mode: teleport next to the target, then the same packets
-local function tpAttack(rep, me, ctrl, t)
+-- TP mode: teleport next to the target, then the same swing
+local function tpAttack(rep, me, ctrl, t, timing, list, params)
 	viewStop(me)
 	phase = "Hit"
 	home = home or me.CFrame
-	if not t.inReach then
-		if not moveTo(rep, me, ctrl, t.cf) then
+	local body = me.SimulatedPosition
+	local inReach = (t.pos - body).Magnitude <= timing.reach - 0.5
+		and visible(body + Vector3.new(0, 2.5, 0), t.head, params, t.actor.Character)
+	if not inReach then
+		local cf = CFrame.lookAt(t.stand, t.pos)
+		if not moveTo(rep, me, ctrl, cf) then
 			skip[t.uid] = os.clock() + 5
 			phase = "Skip"
 			return 0.1
 		end
-		task.wait(SETTLE)
+		task.wait(timing.settle)
 	end
-	packetHit(t.actor, t.uid)
-	return math.max(0, SWING_TIME - SWING_DELAY)
+	local extras = extrasFor(list, t.uid, me.SimulatedPosition, timing.reach, params)
+	strike(timing, t.actor, t.uid, extras)
+	return math.max(0, timing.time - timing.delay)
 end
 
 -- one step of the loop. returns how long to wait before the next step
@@ -442,6 +530,7 @@ local function cycle(id)
 		return 0.5
 	end
 
+	-- a server Teleport changes TeleportRevision. the ghost is no longer valid, drop it and pause
 	local rev = me.TeleportRevision or 0
 	if lastRev == nil then
 		lastRev = rev
@@ -450,10 +539,12 @@ local function cycle(id)
 		phase = "Corrected"
 		return 0.5
 	end
-	-- ghost mode never moves the body, so a jump of the body that is not a platform or a vehicle is a server move
+
+	-- ghost mode never moves the body, so a jump that is not a platform or a vehicle is a server move
 	if MODE == "Ghost" then
 		local now = os.clock()
-		if lastBody and me.Platform == nil and not me.Seat and (me.SimulatedPosition - lastBody).Magnitude > 12 and now - lastBodyT < 1 then
+		if lastBody and me.Platform == nil and not me.Seat
+			and (me.SimulatedPosition - lastBody).Magnitude > 12 and now - lastBodyT < 1 then
 			lastBody = nil
 			onCorrection(me)
 			phase = "Corrected"
@@ -466,25 +557,28 @@ local function cycle(id)
 		phase = "Paused"
 		return 0.2
 	end
-
 	if blocked(me, ctrl) then
 		phase = "Blocked"
 		return 0.2
 	end
-	if not holdingMelee(me) then
+
+	local held = heldMelee(me)
+	if not held then
 		phase = "NoMelee"
 		return 0.5
 	end
+	local timing = timingFor(held)
 
 	pruneHits(rep)
 
 	local ghost = MODE == "Ghost"
 	local body = me.SimulatedPosition
 	local here = (ghost and viewPos) or body
-	local t = pick(rep, me, body, here, ghost and GHOST_RANGE or TP_RANGE)
+	local params = losParams(me)
+	local t, list = pick(rep, body, here, ghost and GHOST_RANGE or TP_RANGE, timing.reach, timing.damage, params)
 	if not t then
-		phase = "Idle"
 		lastTag = ""
+		phase = (#list > 0) and "NoLine" or "Idle"
 		if ghost then
 			walkBack(me)
 		elseif home then
@@ -498,9 +592,9 @@ local function cycle(id)
 
 	lastTag = t.tag
 	if ghost then
-		return ghostAttack(id, rep, me, t)
+		return ghostAttack(id, rep, me, t, timing, list, params)
 	end
-	return tpAttack(rep, me, ctrl, t)
+	return tpAttack(rep, me, ctrl, t, timing, list, params)
 end
 
 local function run(id)
@@ -560,9 +654,10 @@ local function statusText()
 	if phase == "Walk" then return "<Warning>Walking the ghost" .. tag .. "</Warning>" end
 	if phase == "Ghost" then return "<Success>Ghost hit" .. tag .. "</Success>" end
 	if phase == "Hit" then return "<Success>Hitting" .. tag .. "</Success>" end
+	if phase == "NoLine" then return "<Warning>No clear line, corpses in the way</Warning>" end
 	if phase == "Corrected" then return "<Error>Server moved you, pausing</Error>" end
 	if phase == "Paused" then return "<Warning>Paused after a correction</Warning>" end
-	if phase == "Skip" then return "<Warning>Skipped, no ground or no hits</Warning>" end
+	if phase == "Skip" then return "<Warning>Skipped</Warning>" end
 	if phase == "Blocked" then return "<Warning>Blocked</Warning>" end
 	if phase == "NoMelee" then return "<Warning>Hold a melee</Warning>" end
 	return "<Muted>Idle</Muted>"
@@ -581,7 +676,7 @@ loadstring(game:HttpGet(LIB .. "addons/Config.luau"))()(Library)
 
 Window = Library:CreateWindow({
 	Name = "Melee Kill",
-	LoadingSubtitle = "stable ghost",
+	LoadingSubtitle = "fast ghost",
 	ToggleUIKeybind = "RightControl",
 	ConfigurationSaving = { FolderName = "MeleeKill" },
 	Home = false,
@@ -634,7 +729,7 @@ Main:CreateToggle({
 
 Main:CreateDropdown({
 	Name = "Mode",
-	Desc = "Ghost: your body stays put, the replicated position walks. TP: teleport next to the target",
+	Desc = "Ghost: your body stays put, the ghost walks. TP: teleport next to the target",
 	Options = { "Ghost", "TP" },
 	CurrentOption = MODE,
 	Flag = "Mode",
@@ -645,7 +740,7 @@ Main:CreateDropdown({
 
 Main:CreateSlider({
 	Name = "Spoof speed",
-	Desc = "Ghost: how fast the replicated position walks, studs/s. 0 = jump (the one that got you teleported)",
+	Desc = "Ghost: how fast the ghost walks, studs/s. 0 = jump (the one that got you teleported)",
 	Range = { 0, 60 },
 	Increment = 1,
 	CurrentValue = SPOOF_SPEED,
@@ -676,17 +771,6 @@ Main:CreateSlider({
 	Callback = function(v) TP_RANGE = v end,
 })
 
-Main:CreateSlider({
-	Name = "Reach",
-	Desc = "keep under the weapon's Reach in Melee.lua",
-	Range = { 2, 7 },
-	Increment = 0.5,
-	CurrentValue = REACH,
-	Suffix = " studs",
-	Flag = "Reach",
-	Callback = function(v) REACH = v end,
-})
-
 Main:CreateStatus({
 	Name = "State",
 	Style = "Row",
@@ -695,9 +779,25 @@ Main:CreateStatus({
 	UpdateRate = 0.25,
 })
 
+Timing:CreateToggle({
+	Name = "Weapon timing",
+	Desc = "Time, Delay, Reach and Damage from the Melee config of the weapon you hold. off = the sliders below",
+	Flag = "AutoTiming",
+	CurrentValue = AUTO_TIMING,
+	Callback = function(On) AUTO_TIMING = On end,
+})
+
+Timing:CreateToggle({
+	Name = "Multi hit (experimental)",
+	Desc = "one Slash, Impacts on every target in reach and in line. the server may ignore the extra ones",
+	Flag = "MultiHit",
+	CurrentValue = MULTI_HIT,
+	Callback = function(On) MULTI_HIT = On end,
+})
+
 Timing:CreateSlider({
 	Name = "Cycle time",
-	Desc = "seconds from one slash to the next, Melee.lua Time. below the slash to impact does nothing",
+	Desc = "manual: seconds from one slash to the next",
 	Range = { 0.25, 2 },
 	Increment = 0.05,
 	CurrentValue = SWING_TIME,
@@ -708,7 +808,7 @@ Timing:CreateSlider({
 
 Timing:CreateSlider({
 	Name = "Slash to impact",
-	Desc = "seconds between the Slash and Impact packets, Melee.lua Delay",
+	Desc = "manual: seconds between the Slash and Impact packets",
 	Range = { 0.1, 0.6 },
 	Increment = 0.01,
 	CurrentValue = SWING_DELAY,
@@ -718,8 +818,19 @@ Timing:CreateSlider({
 })
 
 Timing:CreateSlider({
+	Name = "Reach",
+	Desc = "manual: keep under the weapon's Reach in Melee.lua",
+	Range = { 2, 7 },
+	Increment = 0.5,
+	CurrentValue = REACH,
+	Suffix = " studs",
+	Flag = "Reach",
+	Callback = function(v) REACH = v end,
+})
+
+Timing:CreateSlider({
 	Name = "Settle",
-	Desc = "wait after the ghost arrives or the TP lands, before the Slash packet",
+	Desc = "wait after the ghost arrives or the TP lands, before the slash",
 	Range = { 0.03, 0.3 },
 	Increment = 0.01,
 	CurrentValue = SETTLE,
@@ -758,7 +869,7 @@ Window:LoadAutoload()
 
 Window:Notify({
 	Title = "Melee Kill",
-	Content = "Ghost walks at the Spoof speed. Corpses are skipped. 3 server moves in 60s stop the aura.",
+	Content = "Weapon timing comes from the Melee config. 'No clear line' means corpses or walls block every target.",
 	Type = "Success",
 	Duration = 6,
 })
