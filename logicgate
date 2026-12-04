@@ -1,9 +1,24 @@
--- melee tp kill, far + packet hits + HawkTokaiLib ui (executor, needs getgc and game:HttpGet)
--- hits are the two InventoryAction packets MeleeInventory._use sends, no local Action and no local raycast:
---   Slash  : FireServer("InventoryAction", "Slash", n)            n = math.random(1, 3), like _use
---   Impact : FireServer("InventoryAction", "Impact", pos, UID, partName), sent Delay after the slash
--- far targets: BlockService only keeps the map near the camera focus, so a TP far away can land on nothing.
---   the spot has to have ground under it before we hit. no ground within STREAM_WAIT means skip the target.
+-- melee kill aura, NPC priority, Ghost (stand still) + TP fallback, packet hits, HawkTokaiLib ui (executor, needs getgc and game:HttpGet)
+--
+-- priority (lowest number first), read from the actor the server keeps in sync:
+--   0  NPC that is calling on radio AND has spotted you   (Radioing == true, _spotted[your UID] timer > 0)
+--   1  NPC that has spotted you                           (ActionActor 'Spotted' sets _spotted[target UID] = {timer, pos})
+--   2  NPC calling on radio                               (StateActor 'Radio' sets Radioing; only within 1500 studs of the camera)
+--   3  other NPC (zombies: Zombie == true, bots: Owner == nil)
+--   4  players (Owner ~= nil), only when Attack players is on
+-- within a tier: in reach first, then the nearest.
+--
+-- Ghost mode, the body never moves:
+--   SimulatedPosition   : your body. the controller writes it every frame, we never touch it
+--   ForceNextPosition   : set to a spot 3.5 studs from the target. ReplicatorService.Update sends ForceNextPosition or
+--                         SimulatedPosition every tick and clears it, so we set it again every 20ms and every tick sends the spot
+--   Firmenexposition    : the set + send step. startSpoof sets ForceNextPosition and calls expose (same args as the tick) now
+--   ServerPosition      : the target's spot, Replicator:GetActorPosition (ServerPosition unless UseClient)
+--   CharacterController : only read for state (Goal, Seat, Downed...). no Teleport in ghost mode
+--   then the packets, same as MeleeInventory._use: Slash, wait Delay, Impact {head pos, actor UID, "Head"}
+--
+-- TP mode (fallback): CharacterController:Teleport next to the target, then the same packets.
+--
 -- lib     : longtokaiikari-source/HawkTokaiLib at commit f3e9f15 (Source.luau and addons/Config.luau, reviewed)
 -- icons   : Footagesus/Icons at commit 46d30c1, data-only file
 -- skipped : Loader.luau, RunProtected, Home (Home calls ipinfo.io)
@@ -32,7 +47,7 @@ local Network = find(function(t)
 end)
 
 if not (ClientService and Network) then
-	warn("[melee tp] missing live objects. ClientService=" .. tostring(ClientService ~= nil)
+	warn("[melee kill] missing live objects. ClientService=" .. tostring(ClientService ~= nil)
 		.. " Network=" .. tostring(Network ~= nil))
 	return
 end
@@ -42,26 +57,32 @@ local function v3t(v)
 end
 
 -- ============================================================ settings the ui writes
-local TP_RANGE = 1000     -- how far we look for a target and TP to it, studs
-local REACH = 4.5         -- keep under Melee.lua Reach for your weapon
-local SWING_DELAY = 0.25  -- Melee.lua Delay: slash to impact
-local SWING_TIME = 0.5    -- seconds from one slash to the next, never below SWING_DELAY in effect
-local SETTLE = 0.1        -- after a TP, let the exposed position land before the slash
-local STREAM_WAIT = 2     -- seconds to wait for ground under a far TP spot before skipping the target
-local RETURN_HOME = true  -- TP back to the start spot when no target is left
+local MODE = "Ghost"          -- "Ghost": stand still, spoof the replicated position. "TP": teleport next to the target
+local PRIORITY = true         -- rank radio callers and NPCs that spotted you first
+local ATTACK_PLAYERS = true   -- players are targets too, but always last
+local GHOST_RANGE = 150       -- ghost reach from where you stand, studs. a bigger jump on the wire is easier to catch
+local TP_RANGE = 1000         -- TP mode: how far we look for a target and TP to it, studs
+local REACH = 4.5             -- keep under Melee.lua Reach for your weapon
+local SWING_DELAY = 0.25      -- Melee.lua Delay: slash to impact
+local SWING_TIME = 0.5        -- seconds from one slash to the next. below SWING_DELAY does nothing
+local SETTLE = 0.08           -- after the spoof or TP is sent, wait before the slash so it lands first
+local STREAM_WAIT = 2         -- TP mode: seconds to wait for ground under the TP spot before skipping the target
+local RETURN_HOME = true      -- TP mode: TP back to the start spot when no target is left
 
 -- ============================================================ state
 local running = false
-local active = 0          -- generation id, a stale loop exits when it no longer matches
-local home = nil          -- CFrame to return to
-local phase = "Off"       -- Off / Idle / Hit / Blocked / NoMelee / Skip, read by the status line
-local skip = {}           -- actor uid -> os.clock() until which it is ignored (no ground under it)
+local active = 0              -- generation id, a stale loop exits when it no longer matches
+local home = nil              -- TP mode: CFrame to return to
+local phase = "Off"           -- Off / Idle / Hit / Ghost / Blocked / NoMelee / Skip, read by the status line
+local lastTag = ""            -- why the current target was picked, for the status line
+local skip = {}               -- actor uid -> os.clock() until which it is ignored
+local spoofToken = 0          -- bumps every time a spoof starts or stops, the old spoof loop sees it and exits
 
 local function getLocal()
 	local rep = ClientService.Replicator
 	local me = rep and rep.LocalActor
 	local ctrl = me and me.Controller
-	if not ctrl or not ctrl.Teleport or not me.Alive then return nil end
+	if not ctrl or not me.Alive then return nil end
 	return rep, me, ctrl
 end
 
@@ -87,8 +108,8 @@ local function expose(rep, me)
 	rep._lastReplicate = now + 0.1
 end
 
+-- TP mode only. CharacterController:Teleport moves the body, keepVehicle = true so it does not detach us
 local function tpTo(rep, me, ctrl, cf)
-	-- keepVehicle = true so Teleport does not detach us. Teleport sets SimulatedPosition, CFrame, Position, ForceNextPosition
 	ctrl:Teleport(cf, true)
 	me.ForceNextPosition = cf.Position
 	expose(rep, me)
@@ -130,8 +151,7 @@ local function groundUnder(pos, params)
 	return workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -80, 0), params) ~= nil
 end
 
--- TP to cf, then make sure there is ground under it. far away the map may not be streamed in yet,
--- so hold the spot (TP again every 0.1s, that also resets gravity) until ground shows up or STREAM_WAIT runs out
+-- TP mode: TP to cf, then hold it until there is ground under it (the map streams in around the body)
 local function moveTo(rep, me, ctrl, cf)
 	local params = losParams(me)
 	tpTo(rep, me, ctrl, cf)
@@ -146,25 +166,78 @@ local function moveTo(rep, me, ctrl, cf)
 	return true
 end
 
--- targets already in reach come first (no TP). then the nearest one within TP_RANGE with a clear line to its head.
--- the 12 nearest are checked, the first one that passes wins
-local function pick(rep, me)
+-- Ghost mode. the spot goes out on the wire right away, and the loop keeps ForceNextPosition set, so each game
+-- tick sends the spot instead of the real position. the body does not move and the controller is not called
+local function startSpoof(rep, me, spot)
+	spoofToken = spoofToken + 1
+	local my = spoofToken
+	me.ForceNextPosition = spot
+	expose(rep, me)
+	task.spawn(function()
+		while spoofToken == my do
+			me.ForceNextPosition = spot
+			task.wait(0.02)
+		end
+	end)
+end
+
+local function stopSpoof(me)
+	spoofToken = spoofToken + 1
+	if me then
+		-- the next tick sends SimulatedPosition, and the body never left
+		me.ForceNextPosition = nil
+	end
+end
+
+-- priority tier of one actor, and the tag the status line shows. nil means do not target it
+local function tierOf(rep, actor)
+	local npc = actor.Zombie == true or actor.Owner == nil
+	if not npc then
+		if ATTACK_PLAYERS then
+			return 4, "player"
+		end
+		return nil
+	end
+	if not PRIORITY then
+		return 3, ""
+	end
+
+	local entry = actor._spotted and actor._spotted[rep._uid]
+	local spottedUs = entry ~= nil and entry[1] > 0
+	local radio = actor.Radioing == true
+
+	if spottedUs and radio then return 0, "radio + spotted" end
+	if spottedUs then return 1, "spotted" end
+	if radio then return 2, "radio" end
+	return 3, ""
+end
+
+-- the best target: tier first, then in reach, then the nearest. the 12 best are checked for a clear line to the head,
+-- the first one that passes wins
+local function pick(rep, me, range)
 	local here = me.SimulatedPosition
 	local params = losParams(me)
 	local now = os.clock()
 	local list = {}
 	for uid, actor in pairs(rep.Actors) do
 		if actor ~= rep.LocalActor and actor.Alive and (skip[uid] or 0) < now then
-			local pos = rep:GetActorPosition(uid)
+			local tier, tag = tierOf(rep, actor)
+			local pos = tier and rep:GetActorPosition(uid)
 			if pos then
 				local d = (pos - here).Magnitude
-				if d <= TP_RANGE then
-					list[#list + 1] = { uid = uid, actor = actor, pos = pos, dist = d, inReach = d <= REACH - 0.5 }
+				if d <= range then
+					list[#list + 1] = {
+						uid = uid, actor = actor, pos = pos, dist = d,
+						inReach = d <= REACH - 0.5, tier = tier, tag = tag,
+					}
 				end
 			end
 		end
 	end
 	table.sort(list, function(a, b)
+		if a.tier ~= b.tier then
+			return a.tier < b.tier
+		end
 		if a.inReach ~= b.inReach then
 			return a.inReach
 		end
@@ -202,6 +275,7 @@ local function cycle()
 	local rep, me, ctrl = getLocal()
 	if not rep then
 		phase = "Idle"
+		lastTag = ""
 		return 0.5
 	end
 	if blocked(me, ctrl) then
@@ -213,23 +287,45 @@ local function cycle()
 		return 0.5
 	end
 
-	local t = pick(rep, me)
+	local ghost = MODE == "Ghost"
+	local t = pick(rep, me, ghost and GHOST_RANGE or TP_RANGE)
 	if t then
-		phase = "Hit"
-		home = home or me.CFrame
-		if not t.inReach then
-			if not moveTo(rep, me, ctrl, t.cf) then
-				skip[t.uid] = os.clock() + 5
-				phase = "Skip"
-				return 0.1
+		lastTag = t.tag
+		if ghost then
+			if t.inReach then
+				-- the real position is already in reach, no spoof needed
+				stopSpoof(me)
+				phase = "Hit"
+			else
+				if not groundUnder(t.cf.Position, losParams(me)) then
+					skip[t.uid] = os.clock() + 5
+					phase = "Skip"
+					return 0.1
+				end
+				phase = "Ghost"
+				startSpoof(rep, me, t.cf.Position)
+				task.wait(SETTLE)
 			end
-			task.wait(SETTLE)
+		else
+			stopSpoof(me)
+			phase = "Hit"
+			home = home or me.CFrame
+			if not t.inReach then
+				if not moveTo(rep, me, ctrl, t.cf) then
+					skip[t.uid] = os.clock() + 5
+					phase = "Skip"
+					return 0.1
+				end
+				task.wait(SETTLE)
+			end
 		end
 		packetHit(t.actor)
 		return math.max(0, SWING_TIME - SWING_DELAY)
 	end
 
 	phase = "Idle"
+	lastTag = ""
+	stopSpoof(me)
 	if home then
 		if RETURN_HOME then
 			moveTo(rep, me, ctrl, home)
@@ -243,7 +339,7 @@ local function run(id)
 	while running and id == active do
 		local ok, nap = pcall(cycle)
 		if not ok then
-			warn("[melee tp] " .. tostring(nap))
+			warn("[melee kill] " .. tostring(nap))
 			nap = 0.5
 		end
 		task.wait(nap)
@@ -253,11 +349,13 @@ local function run(id)
 	if id ~= active then return end
 
 	phase = "Off"
-	if home and RETURN_HOME then
-		local rep, me, ctrl = getLocal()
-		if rep and not blocked(me, ctrl) then
-			pcall(moveTo, rep, me, ctrl, home)
-		end
+	lastTag = ""
+	local rep, me, ctrl = getLocal()
+	if me then
+		stopSpoof(me)
+	end
+	if MODE == "TP" and home and RETURN_HOME and rep and not blocked(me, ctrl) then
+		pcall(moveTo, rep, me, ctrl, home)
 	end
 	home = nil
 end
@@ -275,7 +373,9 @@ end
 
 local function statusText()
 	if not running then return "<Muted>Off</Muted>" end
-	if phase == "Hit" then return "<Success>Hitting</Success>" end
+	local tag = lastTag ~= "" and (" " .. lastTag) or ""
+	if phase == "Ghost" then return "<Success>Ghost hit" .. tag .. "</Success>" end
+	if phase == "Hit" then return "<Success>Hitting" .. tag .. "</Success>" end
 	if phase == "Skip" then return "<Warning>No ground, skipped</Warning>" end
 	if phase == "Blocked" then return "<Warning>Blocked</Warning>" end
 	if phase == "NoMelee" then return "<Warning>Hold a melee</Warning>" end
@@ -287,29 +387,29 @@ local source = game:HttpGet(LIB .. "Source.luau")
 local pinnedCount
 source, pinnedCount = source:gsub("refs/heads/main/lucide/dist/Icons%.lua", ICONS_REF .. "/lucide/dist/Icons.lua")
 if pinnedCount == 0 then
-	warn("[melee tp] icons url not found in Source.luau, the icon set loads unpinned")
+	warn("[melee kill] icons url not found in Source.luau, the icon set loads unpinned")
 end
 
 local Library = loadstring(source)()
 loadstring(game:HttpGet(LIB .. "addons/Config.luau"))()(Library)
 
 local Window = Library:CreateWindow({
-	Name = "Melee TP Kill",
-	LoadingSubtitle = "far packet kill",
+	Name = "Melee Kill",
+	LoadingSubtitle = "npc priority",
 	ToggleUIKeybind = "RightControl",
-	ConfigurationSaving = { FolderName = "MeleeTPKill" },
+	ConfigurationSaving = { FolderName = "MeleeKill" },
 	Home = false,
 })
 
 local AuraTab = Window:CreateTab({ Name = "Aura", Icon = "swords" })
 local SettingsTab = Window:CreateTab({ Name = "Settings", Icon = "settings" })
 
-local Main = AuraTab:CreateGroupbox({ Name = "Melee TP", Side = "Left" })
+local Main = AuraTab:CreateGroupbox({ Name = "Kill", Side = "Left" })
 local Timing = AuraTab:CreateGroupbox({ Name = "Timing", Side = "Right" })
 
 local AuraToggle = Main:CreateToggle({
-	Name = "Melee TP kill",
-	Desc = "in-reach targets first, then TP to the nearest visible one",
+	Name = "Melee kill",
+	Desc = "NPCs first: radio callers and NPCs that spotted you",
 	Flag = "AuraOn",
 	CurrentValue = false,
 	Callback = function(On)
@@ -326,9 +426,47 @@ Main:CreateKeybind({
 	end,
 })
 
+Main:CreateToggle({
+	Name = "NPC priority",
+	Desc = "radio callers and NPCs that spotted you die first",
+	Flag = "Priority",
+	CurrentValue = PRIORITY,
+	Callback = function(On) PRIORITY = On end,
+})
+
+Main:CreateToggle({
+	Name = "Attack players",
+	Desc = "players are targets too, always after the NPCs",
+	Flag = "AttackPlayers",
+	CurrentValue = ATTACK_PLAYERS,
+	Callback = function(On) ATTACK_PLAYERS = On end,
+})
+
+Main:CreateDropdown({
+	Name = "Mode",
+	Desc = "Ghost: stand still and spoof the replicated spot. TP: teleport next to the target",
+	Options = { "Ghost", "TP" },
+	CurrentOption = MODE,
+	Flag = "Mode",
+	Callback = function(v)
+		MODE = v
+	end,
+})
+
+Main:CreateSlider({
+	Name = "Ghost range",
+	Desc = "Ghost mode: how far a target can be from where you stand",
+	Range = { 20, 1000 },
+	Increment = 10,
+	CurrentValue = GHOST_RANGE,
+	Suffix = " studs",
+	Flag = "GhostRange",
+	Callback = function(v) GHOST_RANGE = v end,
+})
+
 Main:CreateSlider({
 	Name = "TP range",
-	Desc = "how far a target can be, measured from where you stand",
+	Desc = "TP mode: how far a target can be, studs",
 	Range = { 10, 1000 },
 	Increment = 10,
 	CurrentValue = TP_RANGE,
@@ -358,7 +496,7 @@ Main:CreateStatus({
 
 Timing:CreateSlider({
 	Name = "Cycle time",
-	Desc = "seconds from one slash to the next, Melee.lua Time. faster than the Delay does nothing",
+	Desc = "seconds from one slash to the next, Melee.lua Time. below the slash to impact does nothing",
 	Range = { 0.25, 2 },
 	Increment = 0.05,
 	CurrentValue = SWING_TIME,
@@ -380,8 +518,8 @@ Timing:CreateSlider({
 
 Timing:CreateSlider({
 	Name = "Settle",
-	Desc = "wait after a TP before the Slash packet",
-	Range = { 0.05, 0.3 },
+	Desc = "wait after the spoof or TP is sent, before the Slash packet",
+	Range = { 0.03, 0.3 },
 	Increment = 0.01,
 	CurrentValue = SETTLE,
 	Suffix = " s",
@@ -391,7 +529,7 @@ Timing:CreateSlider({
 
 Timing:CreateSlider({
 	Name = "Stream wait",
-	Desc = "how long a far TP waits for the map to load under it before skipping the target",
+	Desc = "TP mode: how long to wait for ground under a far TP spot before skipping the target",
 	Range = { 0.5, 5 },
 	Increment = 0.5,
 	CurrentValue = STREAM_WAIT,
@@ -402,7 +540,7 @@ Timing:CreateSlider({
 
 Timing:CreateToggle({
 	Name = "Return home",
-	Desc = "TP back to the start spot when no target is left",
+	Desc = "TP mode: TP back to the start spot when no target is left",
 	Flag = "ReturnHome",
 	CurrentValue = RETURN_HOME,
 	Callback = function(On) RETURN_HOME = On end,
@@ -418,8 +556,8 @@ end)
 Window:LoadAutoload()
 
 Window:Notify({
-	Title = "Melee TP Kill",
-	Content = "K toggles. Packets only. Far targets wait for the map to load under them.",
+	Title = "Melee Kill",
+	Content = "NPCs that call radio or spotted you go first. Test on an alt first.",
 	Type = "Success",
 	Duration = 5,
 })
