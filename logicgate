@@ -1,23 +1,25 @@
--- melee kill aura, NPC priority, Ghost (stand still) + TP fallback, packet hits, HawkTokaiLib ui (executor, needs getgc and game:HttpGet)
+-- melee kill aura, stable Ghost + TP fallback, packet hits, HawkTokaiLib ui (executor, needs getgc and game:HttpGet)
 --
--- priority (lowest number first), read from the actor the server keeps in sync:
---   0  NPC that is calling on radio AND has spotted you   (Radioing == true, _spotted[your UID] timer > 0)
---   1  NPC that has spotted you                           (ActionActor 'Spotted' sets _spotted[target UID] = {timer, pos})
---   2  NPC calling on radio                               (StateActor 'Radio' sets Radioing; only within 1500 studs of the camera)
---   3  other NPC (zombies: Zombie == true, bots: Owner == nil)
---   4  players (Owner ~= nil), only when Attack players is on
--- within a tier: in reach first, then the nearest.
+-- what changed from melee_priority_kill_ui.lua, and why:
+--   corpses    : a zombie is dead when Health == nil (ZombieClass.Update sets Alive = false only then, and a corpse can keep
+--                Alive = true for a while). an actor is dead when Health <= 0, or its state Dead is set.
+--   no jumps   : the ghost (the position the server sees) walks to the target at SPOOF_SPEED studs/s. the body stays still.
+--                SPOOF_SPEED = 0 jumps, the old behaviour, which is what the server caught.
+--   corrections: the server moves you with ActivateController('Teleport', cf, keepVehicle, revision). that changes
+--                TeleportRevision. when it changes, the ghost is dropped, the aura pauses, and after CORRECTION_LIMIT
+--                corrections inside 60 seconds the aura stops by itself.
+--   hit check  : a target still alive after HIT_LIMIT hits is skipped for a few seconds, the server is not taking the hits.
 --
--- Ghost mode, the body never moves:
---   SimulatedPosition   : your body. the controller writes it every frame, we never touch it
---   ForceNextPosition   : set to a spot 3.5 studs from the target. ReplicatorService.Update sends ForceNextPosition or
---                         SimulatedPosition every tick and clears it, so we set it again every 20ms and every tick sends the spot
---   Firmenexposition    : the set + send step. startSpoof sets ForceNextPosition and calls expose (same args as the tick) now
---   ServerPosition      : the target's spot, Replicator:GetActorPosition (ServerPosition unless UseClient)
---   CharacterController : only read for state (Goal, Seat, Downed...). no Teleport in ghost mode
+-- priority (lowest number first), from the actor the server keeps in sync:
+--   0 NPC calling on radio AND spotted you | 1 NPC spotted you | 2 NPC calling on radio | 3 other NPC | 4 player
+--   within a tier: nearest to the ghost first.
+--
+-- Ghost mode: the body never moves, only ForceNextPosition is set (every 20ms, the game's tick sends it).
+--   SimulatedPosition   : your body
+--   ForceNextPosition   : the ghost position. Firmenexposition = the set + send step, Force next position = the tick's consume
+--   ServerPosition      : target spot, Replicator:GetActorPosition
+--   CharacterController : only read for state (Goal, Seat, Downed...), no Teleport in ghost mode
 --   then the packets, same as MeleeInventory._use: Slash, wait Delay, Impact {head pos, actor UID, "Head"}
---
--- TP mode (fallback): CharacterController:Teleport next to the target, then the same packets.
 --
 -- lib     : longtokaiikari-source/HawkTokaiLib at commit f3e9f15 (Source.luau and addons/Config.luau, reviewed)
 -- icons   : Footagesus/Icons at commit 46d30c1, data-only file
@@ -57,26 +59,40 @@ local function v3t(v)
 end
 
 -- ============================================================ settings the ui writes
-local MODE = "Ghost"          -- "Ghost": stand still, spoof the replicated position. "TP": teleport next to the target
+local MODE = "Ghost"          -- "Ghost": stand still, the replicated position walks. "TP": teleport next to the target
 local PRIORITY = true         -- rank radio callers and NPCs that spotted you first
-local ATTACK_PLAYERS = true   -- players are targets too, but always last
-local GHOST_RANGE = 150       -- ghost reach from where you stand, studs. a bigger jump on the wire is easier to catch
+local ATTACK_PLAYERS = true   -- players are targets too, always last
+local GHOST_RANGE = 150       -- ghost leash: targets must be this close to your body, studs
+local SPOOF_SPEED = 16        -- studs per second the ghost walks. 0 = jump. ~ a bot's sprint speed in BotPresets
 local TP_RANGE = 1000         -- TP mode: how far we look for a target and TP to it, studs
 local REACH = 4.5             -- keep under Melee.lua Reach for your weapon
 local SWING_DELAY = 0.25      -- Melee.lua Delay: slash to impact
 local SWING_TIME = 0.5        -- seconds from one slash to the next. below SWING_DELAY does nothing
-local SETTLE = 0.08           -- after the spoof or TP is sent, wait before the slash so it lands first
+local SETTLE = 0.12           -- after the ghost arrives or the TP lands, wait before the slash so the position lands first
 local STREAM_WAIT = 2         -- TP mode: seconds to wait for ground under the TP spot before skipping the target
 local RETURN_HOME = true      -- TP mode: TP back to the start spot when no target is left
+local HIT_LIMIT = 4           -- hits on one target that is still alive: skip it, the server is not taking them
+local CORRECTION_LIMIT = 3    -- server corrections inside 60 seconds before the aura stops itself
 
 -- ============================================================ state
+local setRunning              -- assigned below, the cycle needs it to stop itself
+local notify                  -- assigned below, once the window exists
+local Window                  -- assigned below
 local running = false
 local active = 0              -- generation id, a stale loop exits when it no longer matches
 local home = nil              -- TP mode: CFrame to return to
-local phase = "Off"           -- Off / Idle / Hit / Ghost / Blocked / NoMelee / Skip, read by the status line
+local phase = "Off"           -- Off / Idle / Walk / Ghost / Hit / Corrected / Paused / Blocked / NoMelee / Skip
 local lastTag = ""            -- why the current target was picked, for the status line
 local skip = {}               -- actor uid -> os.clock() until which it is ignored
-local spoofToken = 0          -- bumps every time a spoof starts or stops, the old spoof loop sees it and exits
+local hitsOn = {}             -- actor uid -> hits sent that it survived
+local viewPos = nil           -- the ghost: where the server thinks you are. nil = at your body
+local walkGoal = nil         -- where the ghost walks to
+local walkerAlive = false     -- one walker loop at a time
+local lastRev = nil           -- last TeleportRevision we saw
+local pauseUntil = 0          -- after a correction the aura waits before it spoofs again
+local corrections = {}        -- os.clock() of each correction
+local lastBody = nil          -- ghost mode: the body position last cycle, a jump the body did not make is a server move
+local lastBodyT = 0
 
 local function getLocal()
 	local rep = ClientService.Replicator
@@ -94,6 +110,21 @@ end
 local function holdingMelee(me)
 	local held = me._equipped and me._inventory and me._inventory[me._equipped]
 	return held and held.Slash ~= nil and held.Impact ~= nil
+end
+
+-- a corpse is not a target. ZombieClass.Died destroys RootPart, zombies are dead when Health is nil or false (the game's own
+-- check in ZombieClass.Update), actors are dead when Health <= 0. the state Dead and _diedPosition are checked too
+local function isDead(actor)
+	if actor.Alive == false then return true end
+	local state = actor.CurrentState
+	if (state ~= nil and state.Dead == true) or actor._diedPosition ~= nil then return true end
+	local root = actor.RootPart
+	if root ~= nil and root.Parent == nil then return true end
+	if actor.Zombie == true then
+		return not actor.Health
+	end
+	local hp = actor.Health
+	return type(hp) == "number" and hp <= 0
 end
 
 -- ReplicatorService.Update does: if _lastReplicate < tick() then send ForceNextPosition or SimulatedPosition,
@@ -166,29 +197,81 @@ local function moveTo(rep, me, ctrl, cf)
 	return true
 end
 
--- Ghost mode. the spot goes out on the wire right away, and the loop keeps ForceNextPosition set, so each game
--- tick sends the spot instead of the real position. the body does not move and the controller is not called
-local function startSpoof(rep, me, spot)
-	spoofToken = spoofToken + 1
-	local my = spoofToken
-	me.ForceNextPosition = spot
-	expose(rep, me)
-	task.spawn(function()
-		while spoofToken == my do
-			me.ForceNextPosition = spot
-			task.wait(0.02)
-		end
-	end)
-end
-
-local function stopSpoof(me)
-	spoofToken = spoofToken + 1
+-- ============================================================ the ghost
+local function viewStop(me)
+	viewPos = nil
+	walkGoal = nil
 	if me then
-		-- the next tick sends SimulatedPosition, and the body never left
-		me.ForceNextPosition = nil
+		me.ForceNextPosition = nil -- the next tick sends SimulatedPosition, the body never left
 	end
 end
 
+-- walks the ghost to walkGoal at SPOOF_SPEED. keeps ForceNextPosition at the ghost every 20ms, so every game tick sends
+-- it. the loop lives while the aura runs or the ghost is still out, so a stop walks it back before it ends
+local function ensureWalker()
+	if walkerAlive then return end
+	walkerAlive = true
+	task.spawn(function()
+		local last = os.clock()
+		while running or viewPos do
+			local now = os.clock()
+			local dt = math.min(now - last, 0.2)
+			last = now
+			if viewPos then
+				local rep = ClientService.Replicator
+				local me = rep and rep.LocalActor
+				if me and MODE == "Ghost" then
+					if walkGoal then
+						local delta = walkGoal - viewPos
+						local step = SPOOF_SPEED * dt
+						if SPOOF_SPEED <= 0 or delta.Magnitude <= step then
+							viewPos = walkGoal
+						else
+							viewPos = viewPos + delta.Unit * step
+						end
+					end
+					me.ForceNextPosition = viewPos
+				end
+			end
+			task.wait(0.02)
+		end
+		walkerAlive = false
+	end)
+end
+
+-- walks the ghost back to the body. once it is there the ghost is dropped, so the server never sees a jump back
+local function walkBack(me)
+	if not viewPos then return end
+	local body = me.SimulatedPosition
+	walkGoal = body
+	if (viewPos - body).Magnitude <= 0.6 then
+		viewStop(me)
+	end
+end
+
+-- the server moved us on its own. the ghost is no longer valid: drop it, pause, and stop the aura if it keeps happening
+local function onCorrection(me)
+	lastRev = me and (me.TeleportRevision or 0) or lastRev
+	viewStop(me)
+	pauseUntil = os.clock() + 3
+	local now = os.clock()
+	local recent = {}
+	for _, ts in ipairs(corrections) do
+		if now - ts < 60 then
+			recent[#recent + 1] = ts
+		end
+	end
+	recent[#recent + 1] = now
+	corrections = recent
+	if #recent >= CORRECTION_LIMIT then
+		if notify then
+			notify("server moved you " .. #recent .. " times in 60s. aura stopped. lower the Spoof speed or stand still")
+		end
+		setRunning(false)
+	end
+end
+
+-- ============================================================ targets
 -- priority tier of one actor, and the tag the status line shows. nil means do not target it
 local function tierOf(rep, actor)
 	local npc = actor.Zombie == true or actor.Owner == nil
@@ -212,34 +295,27 @@ local function tierOf(rep, actor)
 	return 3, ""
 end
 
--- the best target: tier first, then in reach, then the nearest. the 12 best are checked for a clear line to the head,
--- the first one that passes wins
-local function pick(rep, me, range)
-	local here = me.SimulatedPosition
+-- leash: range is measured from the body. order: tier, then distance from the ghost (the server's view).
+-- the 12 best are checked for a clear line from their stand spot to the head
+local function pick(rep, me, body, here, range)
 	local params = losParams(me)
 	local now = os.clock()
 	local list = {}
 	for uid, actor in pairs(rep.Actors) do
-		if actor ~= rep.LocalActor and actor.Alive and (skip[uid] or 0) < now then
+		if actor ~= rep.LocalActor and not isDead(actor) and (skip[uid] or 0) < now then
 			local tier, tag = tierOf(rep, actor)
 			local pos = tier and rep:GetActorPosition(uid)
-			if pos then
-				local d = (pos - here).Magnitude
-				if d <= range then
-					list[#list + 1] = {
-						uid = uid, actor = actor, pos = pos, dist = d,
-						inReach = d <= REACH - 0.5, tier = tier, tag = tag,
-					}
-				end
+			if pos and (pos - body).Magnitude <= range then
+				list[#list + 1] = {
+					uid = uid, actor = actor, pos = pos, tier = tier, tag = tag,
+					dist = (pos - here).Magnitude,
+				}
 			end
 		end
 	end
 	table.sort(list, function(a, b)
 		if a.tier ~= b.tier then
 			return a.tier < b.tier
-		end
-		if a.inReach ~= b.inReach then
-			return a.inReach
 		end
 		return a.dist < b.dist
 	end)
@@ -249,9 +325,10 @@ local function pick(rep, me, range)
 		local head = headOf(c.actor)
 		if head and c.actor.Character then
 			local cf = standCF(me, c.pos)
-			local origin = (c.inReach and here or cf.Position) + Vector3.new(0, 2.5, 0)
+			local origin = cf.Position + Vector3.new(0, 2.5, 0)
 			if visible(origin, head, params, c.actor.Character) then
 				c.head, c.cf = head, cf
+				c.inReach = (c.pos - here).Magnitude <= REACH - 0.5
 				return c
 			end
 		end
@@ -260,24 +337,136 @@ local function pick(rep, me, range)
 end
 
 -- the packets MeleeInventory._use sends for one hit: Slash, then Impact after Delay
-local function packetHit(actor)
+local function packetHit(actor, uid)
 	Network:FireServer("InventoryAction", "Slash", math.random(1, 3))
 
 	task.wait(SWING_DELAY)
 
 	local head = headOf(actor)
-	if not head or not actor.Alive then return end
-	Network:FireServer("InventoryAction", "Impact", v3t(head.Position), actor.UID, head.Name)
+	if head and not isDead(actor) then
+		Network:FireServer("InventoryAction", "Impact", v3t(head.Position), actor.UID, head.Name)
+	end
+
+	hitsOn[uid] = (hitsOn[uid] or 0) + 1
+	if hitsOn[uid] >= HIT_LIMIT then
+		skip[uid] = os.clock() + 6
+		hitsOn[uid] = nil
+	end
+end
+
+-- forget the hit count of anything that died or left
+local function pruneHits(rep)
+	for uid in pairs(hitsOn) do
+		local a = rep.Actors[uid]
+		if not a or isDead(a) then
+			hitsOn[uid] = nil
+		end
+	end
+end
+
+-- ghost: walk the ghost to the target's stand spot, then Slash and Impact from there
+local function ghostAttack(id, rep, me, t)
+	local params = losParams(me)
+	if not groundUnder(t.cf.Position, params) then
+		skip[t.uid] = os.clock() + 5
+		phase = "Skip"
+		return 0.05
+	end
+
+	local body = me.SimulatedPosition
+	if not viewPos then
+		viewPos = body
+	end
+	ensureWalker()
+
+	local dist = (viewPos - t.cf.Position).Magnitude
+	local deadline = os.clock() + (SPOOF_SPEED > 0 and (dist / SPOOF_SPEED + 3) or 2)
+	phase = "Walk"
+	local pos = t.pos
+	while os.clock() < deadline do
+		if not (running and id == active) then
+			return 0.1
+		end
+		if (me.TeleportRevision or 0) ~= lastRev then
+			onCorrection(me)
+			phase = "Corrected"
+			return 0.5
+		end
+		pos = rep:GetActorPosition(t.uid)
+		if not pos or isDead(t.actor) then
+			phase = "Idle"
+			return 0.05
+		end
+		walkGoal = standCF(me, pos).Position
+		if viewPos and (viewPos - pos).Magnitude <= REACH - 0.5 then
+			break
+		end
+		task.wait(0.05)
+	end
+
+	if not viewPos or (viewPos - pos).Magnitude > REACH - 0.5 then
+		skip[t.uid] = os.clock() + 5
+		phase = "Skip"
+		return 0.05
+	end
+
+	phase = "Ghost"
+	task.wait(SETTLE)
+	packetHit(t.actor, t.uid)
+	return math.max(0, SWING_TIME - SWING_DELAY)
+end
+
+-- TP mode: teleport next to the target, then the same packets
+local function tpAttack(rep, me, ctrl, t)
+	viewStop(me)
+	phase = "Hit"
+	home = home or me.CFrame
+	if not t.inReach then
+		if not moveTo(rep, me, ctrl, t.cf) then
+			skip[t.uid] = os.clock() + 5
+			phase = "Skip"
+			return 0.1
+		end
+		task.wait(SETTLE)
+	end
+	packetHit(t.actor, t.uid)
+	return math.max(0, SWING_TIME - SWING_DELAY)
 end
 
 -- one step of the loop. returns how long to wait before the next step
-local function cycle()
+local function cycle(id)
 	local rep, me, ctrl = getLocal()
 	if not rep then
 		phase = "Idle"
 		lastTag = ""
 		return 0.5
 	end
+
+	local rev = me.TeleportRevision or 0
+	if lastRev == nil then
+		lastRev = rev
+	elseif rev ~= lastRev then
+		onCorrection(me)
+		phase = "Corrected"
+		return 0.5
+	end
+	-- ghost mode never moves the body, so a jump of the body that is not a platform or a vehicle is a server move
+	if MODE == "Ghost" then
+		local now = os.clock()
+		if lastBody and me.Platform == nil and not me.Seat and (me.SimulatedPosition - lastBody).Magnitude > 12 and now - lastBodyT < 1 then
+			lastBody = nil
+			onCorrection(me)
+			phase = "Corrected"
+			return 0.5
+		end
+		lastBody, lastBodyT = me.SimulatedPosition, now
+	end
+
+	if os.clock() < pauseUntil then
+		phase = "Paused"
+		return 0.2
+	end
+
 	if blocked(me, ctrl) then
 		phase = "Blocked"
 		return 0.2
@@ -287,57 +476,36 @@ local function cycle()
 		return 0.5
 	end
 
+	pruneHits(rep)
+
 	local ghost = MODE == "Ghost"
-	local t = pick(rep, me, ghost and GHOST_RANGE or TP_RANGE)
-	if t then
-		lastTag = t.tag
+	local body = me.SimulatedPosition
+	local here = (ghost and viewPos) or body
+	local t = pick(rep, me, body, here, ghost and GHOST_RANGE or TP_RANGE)
+	if not t then
+		phase = "Idle"
+		lastTag = ""
 		if ghost then
-			if t.inReach then
-				-- the real position is already in reach, no spoof needed
-				stopSpoof(me)
-				phase = "Hit"
-			else
-				if not groundUnder(t.cf.Position, losParams(me)) then
-					skip[t.uid] = os.clock() + 5
-					phase = "Skip"
-					return 0.1
-				end
-				phase = "Ghost"
-				startSpoof(rep, me, t.cf.Position)
-				task.wait(SETTLE)
+			walkBack(me)
+		elseif home then
+			if RETURN_HOME then
+				moveTo(rep, me, ctrl, home)
 			end
-		else
-			stopSpoof(me)
-			phase = "Hit"
-			home = home or me.CFrame
-			if not t.inReach then
-				if not moveTo(rep, me, ctrl, t.cf) then
-					skip[t.uid] = os.clock() + 5
-					phase = "Skip"
-					return 0.1
-				end
-				task.wait(SETTLE)
-			end
+			home = nil
 		end
-		packetHit(t.actor)
-		return math.max(0, SWING_TIME - SWING_DELAY)
+		return 0.2
 	end
 
-	phase = "Idle"
-	lastTag = ""
-	stopSpoof(me)
-	if home then
-		if RETURN_HOME then
-			moveTo(rep, me, ctrl, home)
-		end
-		home = nil
+	lastTag = t.tag
+	if ghost then
+		return ghostAttack(id, rep, me, t)
 	end
-	return 0.3
+	return tpAttack(rep, me, ctrl, t)
 end
 
 local function run(id)
 	while running and id == active do
-		local ok, nap = pcall(cycle)
+		local ok, nap = pcall(cycle, id)
 		if not ok then
 			warn("[melee kill] " .. tostring(nap))
 			nap = 0.5
@@ -345,14 +513,24 @@ local function run(id)
 		task.wait(nap)
 	end
 
-	-- a newer run took over, it owns home now
+	-- a newer run took over, it owns the ghost now
 	if id ~= active then return end
 
 	phase = "Off"
 	lastTag = ""
+
+	-- walk the ghost back to the body first, so the server never sees a jump when the aura stops
+	local deadline = os.clock() + 8
+	while viewPos and os.clock() < deadline do
+		local _, me = getLocal()
+		if not me then break end
+		walkBack(me)
+		task.wait(0.05)
+	end
+
 	local rep, me, ctrl = getLocal()
 	if me then
-		stopSpoof(me)
+		viewStop(me)
 	end
 	if MODE == "TP" and home and RETURN_HOME and rep and not blocked(me, ctrl) then
 		pcall(moveTo, rep, me, ctrl, home)
@@ -360,13 +538,18 @@ local function run(id)
 	home = nil
 end
 
-local function setRunning(on)
+setRunning = function(on)
 	if on == running then return end
 	running = on
 	if on then
 		active = active + 1
 		home = nil
 		skip = {}
+		hitsOn = {}
+		lastRev = nil
+		lastBody = nil
+		corrections = {}
+		ensureWalker()
 		task.spawn(run, active)
 	end
 end
@@ -374,9 +557,12 @@ end
 local function statusText()
 	if not running then return "<Muted>Off</Muted>" end
 	local tag = lastTag ~= "" and (" " .. lastTag) or ""
+	if phase == "Walk" then return "<Warning>Walking the ghost" .. tag .. "</Warning>" end
 	if phase == "Ghost" then return "<Success>Ghost hit" .. tag .. "</Success>" end
 	if phase == "Hit" then return "<Success>Hitting" .. tag .. "</Success>" end
-	if phase == "Skip" then return "<Warning>No ground, skipped</Warning>" end
+	if phase == "Corrected" then return "<Error>Server moved you, pausing</Error>" end
+	if phase == "Paused" then return "<Warning>Paused after a correction</Warning>" end
+	if phase == "Skip" then return "<Warning>Skipped, no ground or no hits</Warning>" end
 	if phase == "Blocked" then return "<Warning>Blocked</Warning>" end
 	if phase == "NoMelee" then return "<Warning>Hold a melee</Warning>" end
 	return "<Muted>Idle</Muted>"
@@ -393,13 +579,17 @@ end
 local Library = loadstring(source)()
 loadstring(game:HttpGet(LIB .. "addons/Config.luau"))()(Library)
 
-local Window = Library:CreateWindow({
+Window = Library:CreateWindow({
 	Name = "Melee Kill",
-	LoadingSubtitle = "npc priority",
+	LoadingSubtitle = "stable ghost",
 	ToggleUIKeybind = "RightControl",
 	ConfigurationSaving = { FolderName = "MeleeKill" },
 	Home = false,
 })
+
+notify = function(msg)
+	Window:Notify({ Title = "Melee Kill", Content = msg, Type = "Warning", Duration = 6 })
+end
 
 local AuraTab = Window:CreateTab({ Name = "Aura", Icon = "swords" })
 local SettingsTab = Window:CreateTab({ Name = "Settings", Icon = "settings" })
@@ -444,7 +634,7 @@ Main:CreateToggle({
 
 Main:CreateDropdown({
 	Name = "Mode",
-	Desc = "Ghost: stand still and spoof the replicated spot. TP: teleport next to the target",
+	Desc = "Ghost: your body stays put, the replicated position walks. TP: teleport next to the target",
 	Options = { "Ghost", "TP" },
 	CurrentOption = MODE,
 	Flag = "Mode",
@@ -454,8 +644,19 @@ Main:CreateDropdown({
 })
 
 Main:CreateSlider({
+	Name = "Spoof speed",
+	Desc = "Ghost: how fast the replicated position walks, studs/s. 0 = jump (the one that got you teleported)",
+	Range = { 0, 60 },
+	Increment = 1,
+	CurrentValue = SPOOF_SPEED,
+	Suffix = " studs/s",
+	Flag = "SpoofSpeed",
+	Callback = function(v) SPOOF_SPEED = v end,
+})
+
+Main:CreateSlider({
 	Name = "Ghost range",
-	Desc = "Ghost mode: how far a target can be from where you stand",
+	Desc = "Ghost: targets must be this close to your body",
 	Range = { 20, 1000 },
 	Increment = 10,
 	CurrentValue = GHOST_RANGE,
@@ -518,7 +719,7 @@ Timing:CreateSlider({
 
 Timing:CreateSlider({
 	Name = "Settle",
-	Desc = "wait after the spoof or TP is sent, before the Slash packet",
+	Desc = "wait after the ghost arrives or the TP lands, before the Slash packet",
 	Range = { 0.03, 0.3 },
 	Increment = 0.01,
 	CurrentValue = SETTLE,
@@ -557,7 +758,7 @@ Window:LoadAutoload()
 
 Window:Notify({
 	Title = "Melee Kill",
-	Content = "NPCs that call radio or spotted you go first. Test on an alt first.",
+	Content = "Ghost walks at the Spoof speed. Corpses are skipped. 3 server moves in 60s stop the aura.",
 	Type = "Success",
-	Duration = 5,
+	Duration = 6,
 })
