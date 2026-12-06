@@ -1,31 +1,23 @@
--- melee tp kill, focus fire, packet hits, HawkTokaiLib ui (executor, needs getgc and game:HttpGet)
+-- melee probe. one NPC, one hit, every step reported. run it on an alt, against a bot you are allowed to test on.
+-- executor, needs getgc and game:HttpGet. press "Run probe", read the report, send it back.
 --
--- base: melee_tp_far_packet_ui.lua, the TP + packet version you confirmed kills. same live-object finds, same TP
---       (ctrl:Teleport, ForceNextPosition sent with expose, ground hold), same two packets.
--- added:
---   focus        : one target is locked until it dies or stops being a target. then the next one
---   priority     : NPCs calling on radio and NPCs that spotted you first, other NPCs, players last
---   out of fight : NPCs that are downed, ziptied, dragged or taken down are not targets
---   status       : the reason nothing is being hit, and swing / kill / no-kill counts
--- ghost (stand still) is NOT here. it is still experimental in melee_focus_ui.lua
+-- what it does, in order (the same chain the aura uses):
+--   [1] the live objects (ClientService, Network)
+--   [2] your character and its controller (ctrl:Teleport is needed for TP)
+--   [3] the melee you hold (Slash and Impact must exist on it)
+--   [4] the nearest living NPC that is still in the fight, its health
+--   [5] a stand spot next to it: on ground and with a clear line to its head
+--   [6] TP there (ctrl:Teleport + ForceNextPosition), wait for ground under you
+--   [7] one Slash, wait Delay, one Impact with the head position, actor UID and "Head"
+--   [8] the NPC's health 0.8 s later. a lower number means the server applied the hit
+--   [9] TP back to where you started
 --
--- hits are the same two packets MeleeInventory._use sends:
---   Slash  : FireServer("InventoryAction", "Slash", n)                 n = math.random(1, 3)
---   Impact : FireServer("InventoryAction", "Impact", {X,Y,Z}, UID, "Head"), Delay after the slash
---
--- lib     : longtokaiikari-source/HawkTokaiLib at commit f3e9f15 (Source.luau and addons/Config.luau, reviewed)
--- icons   : Footagesus/Icons at commit 46d30c1, data-only file
--- skipped : Loader.luau, RunProtected, Home (Home calls ipinfo.io)
+-- reading the result:
+--   health went down           -> the server applied the hit. the aura's hits are fine, look at picking or timing
+--   health unchanged           -> the server did NOT apply the hit. the packets or the position are what it rejects
+--   health not readable        -> the NPC's Health has no number field here. the result cannot be read
+--   a step says "stop"         -> that step is where the aura stalls. report that line
 
-local LIB_REF = "f3e9f15c2aac1c6227cf0cb43ff5c390a15c9470"
-local ICONS_REF = "46d30c19ba7bc601d6ec794a48dc3a89568b1eec"
-local LIB = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/" .. LIB_REF .. "/"
-
--- ============================================================ live game objects (before any download)
--- shared.import is nil after boot (Flux_client.lua), so the objects are found in memory
---   ClientService : has Clients + SquadChanged, .Replicator is the ReplicatorService instance
---   Network       : has _events + _functions + _key, FireServer / FireUnreliableServer
---   MELEE_CFG     : Melee.lua, keyed by weapon build. optional, the sliders are used without it
 local function find(pred)
 	for _, v in pairs(getgc(true)) do
 		if type(v) == "table" and pred(v) then
@@ -44,61 +36,25 @@ local MELEE_CFG = find(function(t)
 	return rawget(t, "M9_Bayonet") ~= nil and rawget(t, "Tomahawk") ~= nil
 end)
 
-if not (ClientService and Network) then
-	warn("[melee kill] missing live objects. ClientService=" .. tostring(ClientService ~= nil)
-		.. " Network=" .. tostring(Network ~= nil))
-	return
-end
+local LIB_REF = "f3e9f15c2aac1c6227cf0cb43ff5c390a15c9470"
+local ICONS_REF = "46d30c19ba7bc601d6ec794a48dc3a89568b1eec"
+local LIB = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/" .. LIB_REF .. "/"
+
+local SETTLE = 0.1
+local STREAM_WAIT = 2
+local RANGE = 200
 
 local function v3t(v)
-	return { v.X, v.Y, v.Z } -- same as ReplicatedStorage/Shared/Utils/vector3toTable
+	return { v.X, v.Y, v.Z }
 end
 
--- ============================================================ settings the ui writes
-local PRIORITY = true         -- radio callers and NPCs that spotted you first
-local ATTACK_PLAYERS = true   -- players are targets too, always last
-local AUTO_TIMING = true      -- Time, Delay, Reach from the Melee config of the weapon you hold
-local TP_RANGE = 1000         -- how far a target can be, studs
-local REACH = 4.5             -- manual reach. keep under the weapon's Reach in Melee.lua
-local SWING_DELAY = 0.25      -- manual: slash to impact (Melee.lua Delay)
-local SWING_TIME = 0.5        -- manual: slash to next slash (Melee.lua Time)
-local SETTLE = 0.1            -- after the TP lands, wait before the slash so the position is there first
-local STREAM_WAIT = 2         -- seconds to wait for ground under the TP spot before skipping the target
-local RETURN_HOME = true      -- TP back to the start spot when no target is left
-local HIT_LIMIT = 4           -- hits on a target that is still alive: skip it for a while
-
--- ============================================================ state
-local running = false
-local active = 0              -- generation id, a stale loop exits when it no longer matches
-local home = nil              -- CFrame to return to
-local phase = "Off"           -- Off / Idle / NoLine / Hit / Skip / Blocked: ... / NoMelee
-local idleNote = ""           -- why nothing is hit right now
-local lastTag = ""            -- why the current target was picked
-local skip = {}               -- actor uid -> os.clock() until which it is ignored
-local hitsOn = {}             -- actor uid -> hits sent that it survived
-local lockUid = nil           -- the target we are focused on, kept until it dies or stops being a target
-local lastHitT = 0            -- os.clock() of the last Slash, the watchdog reads it
-local stats = { swings = 0, kills = 0, nokill = 0 }
-local killSeen = {}          -- uid -> true once its death was counted, so one target counts once
-
--- ============================================================ player state
 local function getLocal()
-	local rep = ClientService.Replicator
+	local rep = ClientService and ClientService.Replicator
 	local me = rep and rep.LocalActor
 	if not me or not me.Alive then return nil end
 	return rep, me, me.Controller
 end
 
--- what stops a swing: MeleeInventory._use checks Sprinting and Locked, and a downed player has no inventory.
--- nothing else (ForcedInventory, Rappelling, Goal, Seat, Swimming and Forced do not stop a swing)
-local function blockReason(me)
-	if me.Sprinting then return "Sprinting" end
-	if me.Locked then return "Locked" end
-	if me.Downed then return "Downed" end
-	return nil
-end
-
--- the melee you hold (the replicator object with Slash and Impact), or nil
 local function heldMelee(me)
 	local held = me._equipped and me._inventory and me._inventory[me._equipped]
 	if held and held.Slash ~= nil and held.Impact ~= nil then
@@ -108,51 +64,34 @@ local function heldMelee(me)
 end
 
 local function timingFor(held)
-	local cfg = AUTO_TIMING and MELEE_CFG and held._build and MELEE_CFG[held._build]
+	local cfg = MELEE_CFG and held._build and MELEE_CFG[held._build]
 	if cfg and cfg.Time and cfg.Delay and cfg.Reach then
 		return { time = cfg.Time, delay = cfg.Delay, reach = cfg.Reach }
 	end
-	return { time = SWING_TIME, delay = SWING_DELAY, reach = REACH }
+	return { time = 0.5, delay = 0.25, reach = 4.5 }
 end
 
--- dead by the game's own rules: Alive is false, or a zombie with no Health (ZombieClass.Update does the same check)
-local function isDead(actor)
-	if actor.Alive == false then return true end
-	if actor.Zombie == true and not actor.Health then return true end
+-- dead by the game's own rules
+local function deadNow(a)
+	if a.Alive == false then return true end
+	if a.Zombie == true and not a.Health then return true end
 	return false
 end
 
--- taken out of the fight by the game: downed, ziptied hostage, dragged, taken down. hitting them does not get a kill
-local function outOfFight(actor)
-	if actor.Downed == true or actor.Dragged == true then return true end
-	local st = actor.CurrentState
+-- taken out of the fight by the game
+local function outOfFight(a)
+	if a.Downed == true or a.Dragged == true then return true end
+	local st = a.CurrentState
 	return st ~= nil and (st.Downed == true or st.Hostage == true or st.Dragged == true or st.TakeDown == true)
 end
 
--- priority tier of one actor, and the tag the status line shows. nil means do not target it
-local function tierOf(rep, actor)
-	local npc = actor.Zombie == true or actor.Owner == nil
-	if not npc then
-		if ATTACK_PLAYERS then
-			return 4, "player"
-		end
-		return nil
-	end
-	if not PRIORITY then
-		return 3, ""
-	end
-	local entry = actor._spotted and actor._spotted[rep._uid]
-	local spottedUs = entry ~= nil and entry[1] > 0
-	local radio = actor.Radioing == true
-	if spottedUs and radio then return 0, "radio + spotted" end
-	if spottedUs then return 1, "spotted" end
-	if radio then return 2, "radio" end
-	return 3, ""
+-- the health the client can read: a number, or the Ability number of a zombie's limb table
+local function healthOf(a)
+	if type(a.Health) == "number" then return a.Health end
+	if type(a.Health) == "table" and type(a.Health.Ability) == "number" then return a.Health.Ability end
+	return nil
 end
 
--- ============================================================ TP (the same as melee_tp_far_packet_ui.lua)
--- ReplicatorService.Update does: if _lastReplicate < tick() then send ForceNextPosition or SimulatedPosition,
--- clear ForceNextPosition, _lastReplicate = now + 0.1. this is the same thing, run now
 local function expose(rep, me)
 	local now = tick()
 	local p = me.ForceNextPosition or me.SimulatedPosition
@@ -163,14 +102,12 @@ local function expose(rep, me)
 	rep._lastReplicate = now + 0.1
 end
 
--- CharacterController:Teleport moves the body. keepVehicle = true so it does not detach us
 local function tpTo(rep, me, ctrl, cf)
 	ctrl:Teleport(cf, true)
 	me.ForceNextPosition = cf.Position
 	expose(rep, me)
 end
 
--- our character and the camera are ignored. the default collision group, same as the working version
 local function losParams(me)
 	local p = RaycastParams.new()
 	p.FilterType = Enum.RaycastFilterType.Exclude
@@ -182,9 +119,8 @@ local function losParams(me)
 	return p
 end
 
--- the head is the hit part. the game only ever sends a part that is a child of the actor's Character
-local function headOf(actor)
-	local head = actor.Parts and actor.Parts.Head
+local function headOf(a)
+	local head = a.Parts and a.Parts.Head
 	if head and head:IsA("BasePart") then
 		return head
 	end
@@ -200,8 +136,7 @@ local function groundUnder(pos, params)
 	return workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -80, 0), params) ~= nil
 end
 
--- the TP spot: the point nearest to 'from' around the target, at the weapon's reach, that stands on ground and sees the head.
--- 24 points (12 angles, 2 radii). one side blocked by corpses or walls does not stop it, the search goes all the way round
+-- 24 points around the target at the weapon's reach, nearest to 'from' first. ground under it and a line to the head
 local function standFor(pos, head, character, from, reach, params)
 	local base = Vector3.new(pos.X, pos.Y, pos.Z)
 	local cands = {}
@@ -224,299 +159,129 @@ local function standFor(pos, head, character, from, reach, params)
 	return nil
 end
 
--- TP to cf, then hold it until there is ground under it (the map streams in around the body)
-local function moveTo(rep, me, ctrl, cf)
-	local params = losParams(me)
-	tpTo(rep, me, ctrl, cf)
-	local started = os.clock()
-	while not groundUnder(cf.Position, params) do
-		if os.clock() - started > STREAM_WAIT then
-			return false
-		end
-		task.wait(0.1)
-		tpTo(rep, me, ctrl, cf)
-	end
-	return true
-end
-
--- ============================================================ targets
--- the candidate for one actor, or nil when it is not a target right now. it carries the TP spot it found
-local function candidateFor(rep, me, uid, actor, body, here, range, reach, params)
-	if not actor or actor == rep.LocalActor or isDead(actor) or outOfFight(actor) or (skip[uid] or 0) >= os.clock() then
-		return nil
-	end
-	local tier, tag = tierOf(rep, actor)
-	if not tier then
-		return nil
-	end
-	local pos = rep:GetActorPosition(uid)
-	if not pos or (pos - body).Magnitude > range then
-		return nil
-	end
-	local head = headOf(actor)
-	if not head or not actor.Character then
-		return nil
-	end
-	local inReach = (pos - here).Magnitude <= reach - 0.5
-	if inReach then
-		if not visible(here + Vector3.new(0, 2.5, 0), head, params, actor.Character) then
-			return nil
-		end
-		return {
-			uid = uid, actor = actor, pos = pos, tier = tier, tag = tag,
-			head = head, cf = nil, inReach = true, dist = (pos - here).Magnitude,
-		}
-	end
-	local stand = standFor(pos, head, actor.Character, here, reach, params)
-	if not stand then
-		return nil
-	end
-	return {
-		uid = uid, actor = actor, pos = pos, tier = tier, tag = tag,
-		head = head, cf = CFrame.lookAt(stand, pos), inReach = false, dist = (pos - here).Magnitude,
-	}
-end
-
--- nothing locked: tier first, then the nearest. the 12 best are tried for a clear line
--- returns the target and how many were in range at all (for the status line)
-local function pick(rep, me, body, range, reach, params)
-	local cands = {}
-	for uid, actor in pairs(rep.Actors) do
-		if actor ~= rep.LocalActor and not isDead(actor) and not outOfFight(actor) and (skip[uid] or 0) < os.clock() then
-			local tier = tierOf(rep, actor)
-			local pos = tier and rep:GetActorPosition(uid)
-			if pos and (pos - body).Magnitude <= range then
-				cands[#cands + 1] = { uid = uid, actor = actor, tier = tier, dist = (pos - body).Magnitude }
-			end
+-- ============================================================ the probe
+local report
+local function runProbe()
+	local out = {}
+	local function say(s)
+		table.insert(out, s)
+		if report then
+			report:Set(table.concat(out, "\n"))
 		end
 	end
-	table.sort(cands, function(a, b)
-		if a.tier ~= b.tier then
-			return a.tier < b.tier
-		end
-		return a.dist < b.dist
-	end)
-	for i = 1, math.min(#cands, 12) do
-		local c = candidateFor(rep, me, cands[i].uid, cands[i].actor, body, body, range, reach, params)
-		if c then
-			return c, #cands
-		end
-	end
-	return nil, #cands
-end
 
--- one swing, the same two packets MeleeInventory._use sends: Slash, wait Delay, Impact on the focused target
-local function strike(timing, actor, uid)
-	Network:FireServer("InventoryAction", "Slash", math.random(1, 3))
-	lastHitT = os.clock()
-	stats.swings = stats.swings + 1
-
-	task.wait(timing.delay)
-
-	local head = headOf(actor)
-	if head and not isDead(actor) then
-		Network:FireServer("InventoryAction", "Impact", v3t(head.Position), actor.UID, head.Name)
-		task.delay(0.6, function()
-			if isDead(actor) then
-				if not killSeen[uid] then
-					killSeen[uid] = true
-					stats.kills = stats.kills + 1
-				end
-			else
-				stats.nokill = stats.nokill + 1
-			end
-		end)
+	say("[1] objects: ClientService " .. (ClientService and "ok" or "MISSING") .. ", Network " .. (Network and "ok" or "MISSING")
+		.. ", MELEE_CFG " .. (MELEE_CFG and "ok" or "not found (fallback timing)"))
+	if not (ClientService and Network) then
+		say("stop at [1]")
+		return
 	end
 
-	hitsOn[uid] = (hitsOn[uid] or 0) + 1
-	if hitsOn[uid] >= HIT_LIMIT then
-		skip[uid] = os.clock() + 6
-		hitsOn[uid] = nil
-		if lockUid == uid then
-			lockUid = nil
-		end
-	end
-end
-
--- forget the hit count of anything that died or left
-local function pruneHits(rep)
-	for uid in pairs(hitsOn) do
-		local a = rep.Actors[uid]
-		if not a or isDead(a) then
-			hitsOn[uid] = nil
-		end
-	end
-end
-
--- TP to the focused target's spot (unless it is already in reach), then the swing
-local function tpAttack(rep, me, ctrl, t, timing, params)
-	phase = "Hit"
-	home = home or me.CFrame
-	local body = me.SimulatedPosition
-	local inReach = (t.pos - body).Magnitude <= timing.reach - 0.5
-		and visible(body + Vector3.new(0, 2.5, 0), t.head, params, t.actor.Character)
-	if not inReach then
-		local cf = t.cf
-		if not cf then
-			local stand = standFor(t.pos, t.head, t.actor.Character, body, timing.reach, params)
-			cf = stand and CFrame.lookAt(stand, t.pos)
-		end
-		if not cf or not moveTo(rep, me, ctrl, cf) then
-			skip[t.uid] = os.clock() + 5
-			lockUid = nil
-			phase = "Skip"
-			return 0.1
-		end
-		task.wait(SETTLE)
-	end
-	strike(timing, t.actor, t.uid)
-	return math.max(0, timing.time - timing.delay)
-end
-
--- one step of the loop. returns how long to wait before the next step
-local function cycle(id)
 	local rep, me, ctrl = getLocal()
 	if not rep then
-		phase = "Idle"
-		lastTag = ""
-		idleNote = "no living local character"
-		return 0.5
+		say("[2] no living LocalActor. stop at [2]")
+		return
 	end
+	say("[2] alive. controller: " .. (ctrl == nil and "nil" or (ctrl.Teleport and "has Teleport (CharacterController)" or "NO Teleport, not the character controller")))
 	if not (ctrl and ctrl.Teleport) then
-		phase = "Idle"
-		lastTag = ""
-		idleNote = "no character controller to TP with (close the inventory or get teleported once)"
-		return 0.5
-	end
-
-	local why = blockReason(me)
-	if why then
-		phase = "Blocked: " .. why
-		return 0.2
+		say("stop at [2]: TP needs the character controller. close any inventory or get teleported once")
+		return
 	end
 
 	local held = heldMelee(me)
 	if not held then
-		phase = "NoMelee"
-		return 0.5
+		say("[3] no melee in hand (equipped: " .. tostring(me._equipped) .. "). stop at [3]")
+		return
 	end
 	local timing = timingFor(held)
-
-	pruneHits(rep)
+	say(string.format("[3] melee %s: time %.2f, delay %.2f, reach %.1f", tostring(held._build), timing.time, timing.delay, timing.reach))
 
 	local body = me.SimulatedPosition
+	local best, bestD, skipped = nil, math.huge, 0
+	for uid, a in pairs(rep.Actors) do
+		if a ~= rep.LocalActor and not deadNow(a) then
+			local pos = rep:GetActorPosition(uid)
+			if pos then
+				if outOfFight(a) then
+					skipped = skipped + 1
+				else
+					local d = (pos - body).Magnitude
+					if d <= RANGE and d < bestD then
+						best, bestD = { uid = uid, actor = a, pos = pos }, d
+					end
+				end
+			end
+		end
+	end
+	say("[4] npcs left out because they are out of the fight: " .. skipped)
+	if not best then
+		say("[4] no living NPC in the fight within " .. RANGE .. " studs. stop at [4]")
+		return
+	end
+	local head = headOf(best.actor)
+	if not head or not best.actor.Character then
+		say("[4] the target has no head or no character. stop at [4]")
+		return
+	end
+	local hp0 = healthOf(best.actor)
+	say(string.format("[4] target uid %s, %.0f studs away, health before: %s", tostring(best.uid), bestD, tostring(hp0)))
+
 	local params = losParams(me)
-
-	-- keep the focused target until it dies or stops being a target
-	local t = nil
-	if lockUid then
-		t = candidateFor(rep, me, lockUid, rep.Actors[lockUid], body, body, TP_RANGE, timing.reach, params)
-		if not t then
-			lockUid = nil
-		end
+	local stand = standFor(best.pos, head, best.actor.Character, body, timing.reach, params)
+	if not stand then
+		say("[5] no stand spot: no ground or no clear line to the head around it. stop at [5]")
+		return
 	end
-	local considered = 0
-	if not t then
-		t, considered = pick(rep, me, body, TP_RANGE, timing.reach, params)
-		if t then
-			lockUid = t.uid
-		end
+	say(string.format("[5] stand spot found, %.1f studs from the target", (stand - best.pos).Magnitude))
+
+	local start = me.CFrame
+	if not start then
+		say("[6] me.CFrame is nil, cannot return to the start. stop at [6]")
+		return
 	end
-
-	if not t then
-		lastTag = ""
-		-- nothing swung for 8 seconds: the skip list and the hit counts may be what is stuck. forget them
-		if os.clock() - lastHitT > 8 then
-			skip = {}
-			hitsOn = {}
-			lastHitT = os.clock()
-		end
-		local alive = 0
-		for _, a in pairs(rep.Actors) do
-			if a ~= rep.LocalActor and not isDead(a) and not outOfFight(a) then
-				alive = alive + 1
-			end
-		end
-		if considered > 0 then
-			idleNote = considered .. " in range, no clear line"
-		elseif alive > 0 then
-			idleNote = alive .. " in the fight, none in range"
-		else
-			idleNote = "no enemies in the fight"
-		end
-		phase = (considered > 0) and "NoLine" or "Idle"
-		if home then
-			if RETURN_HOME then
-				moveTo(rep, me, ctrl, home)
-			end
-			home = nil
-		end
-		return 0.2
+	local cf = CFrame.lookAt(stand, best.pos)
+	tpTo(rep, me, ctrl, cf)
+	local started = os.clock()
+	local ground = groundUnder(cf.Position, params)
+	while not ground and os.clock() - started < STREAM_WAIT do
+		task.wait(0.1)
+		tpTo(rep, me, ctrl, cf)
+		ground = groundUnder(cf.Position, params)
 	end
-
-	lastTag = t.tag
-	return tpAttack(rep, me, ctrl, t, timing, params)
-end
-
-local function run(id)
-	while running and id == active do
-		local ok, nap = pcall(cycle, id)
-		if not ok then
-			warn("[melee kill] " .. tostring(nap))
-			nap = 0.5
-		end
-		task.wait(nap)
+	if not ground then
+		say("[6] TP: no ground under the spot after " .. STREAM_WAIT .. " s. stop at [6]")
+		tpTo(rep, me, ctrl, start)
+		return
 	end
+	say("[6] TP ok, ground under the spot")
 
-	-- a newer run took over, it owns home now
-	if id ~= active then return end
+	task.wait(SETTLE)
+	Network:FireServer("InventoryAction", "Slash", math.random(1, 3))
+	say("[7] Slash sent")
+	task.wait(timing.delay)
 
-	phase = "Off"
-	lastTag = ""
-	lockUid = nil
-	local rep, me, ctrl = getLocal()
-	if rep and home and RETURN_HOME and ctrl and ctrl.Teleport and not blockReason(me) then
-		pcall(moveTo, rep, me, ctrl, home)
-	end
-	home = nil
-end
-
-local function setRunning(on)
-	if on == running then return end
-	running = on
-	if on then
-		active = active + 1
-		home = nil
-		skip = {}
-		hitsOn = {}
-		lockUid = nil
-		lastHitT = os.clock()
-		stats = { swings = 0, kills = 0, nokill = 0 }
-		killSeen = {}
-		task.spawn(run, active)
-	end
-end
-
-local function statusText()
-	if not running then return "<Muted>Off</Muted>" end
-	local tag = lastTag ~= "" and (" " .. lastTag) or ""
-	local info = string.format("<Muted> | swings %d, kills %d, no kill %d</Muted>",
-		stats.swings, stats.kills, stats.nokill)
-	local base
-	if phase == "Hit" then
-		base = "<Success>Hitting" .. tag .. "</Success>"
-	elseif phase == "Skip" then
-		base = "<Warning>Skipped, no ground or no line</Warning>"
-	elseif phase == "NoLine" then
-		base = "<Warning>No clear line: " .. idleNote .. "</Warning>"
-	elseif string.sub(phase, 1, 7) == "Blocked" then
-		base = "<Warning>" .. phase .. "</Warning>"
-	elseif phase == "NoMelee" then
-		base = "<Warning>Hold a melee</Warning>"
+	local h = headOf(best.actor)
+	if h and not deadNow(best.actor) then
+		Network:FireServer("InventoryAction", "Impact", v3t(h.Position), best.actor.UID, h.Name)
+		say("[7] Impact sent (uid " .. tostring(best.actor.UID) .. ", part " .. tostring(h.Name) .. ")")
 	else
-		base = "<Muted>Idle: " .. idleNote .. "</Muted>"
+		say("[7] Impact NOT sent: the target is no longer alive or has no head. stop at [7]")
 	end
-	return base .. info
+
+	task.wait(0.8)
+	local hp1 = healthOf(best.actor)
+	if deadNow(best.actor) then
+		say("[8] RESULT: the target died. the server applied the hit")
+	elseif hp0 ~= nil and hp1 ~= nil and hp1 < hp0 then
+		say(string.format("[8] RESULT: health %s -> %s. the server applied the hit", tostring(hp0), tostring(hp1)))
+	elseif hp0 == nil or hp1 == nil then
+		say("[8] RESULT: health not readable (" .. tostring(hp0) .. " -> " .. tostring(hp1) .. "). cannot tell")
+	else
+		say(string.format("[8] RESULT: health %s -> %s, unchanged. the server did NOT apply the hit", tostring(hp0), tostring(hp1)))
+	end
+
+	tpTo(rep, me, ctrl, start)
+	say("[9] back at the start spot")
 end
 
 -- ============================================================ ui (HawkTokaiLib)
@@ -524,163 +289,33 @@ local source = game:HttpGet(LIB .. "Source.luau")
 local pinnedCount
 source, pinnedCount = source:gsub("refs/heads/main/lucide/dist/Icons%.lua", ICONS_REF .. "/lucide/dist/Icons.lua")
 if pinnedCount == 0 then
-	warn("[melee kill] icons url not found in Source.luau, the icon set loads unpinned")
+	warn("[probe] icons url not found in Source.luau, the icon set loads unpinned")
 end
 
 local Library = loadstring(source)()
 loadstring(game:HttpGet(LIB .. "addons/Config.luau"))()(Library)
 
 local Window = Library:CreateWindow({
-	Name = "Melee Kill",
-	LoadingSubtitle = "tp focus",
+	Name = "Melee Probe",
+	LoadingSubtitle = "one hit, every step",
 	ToggleUIKeybind = "RightControl",
-	ConfigurationSaving = { FolderName = "MeleeKill" },
+	ConfigurationSaving = { FolderName = "MeleeProbe" },
 	Home = false,
 })
 
-local AuraTab = Window:CreateTab({ Name = "Aura", Icon = "swords" })
-local SettingsTab = Window:CreateTab({ Name = "Settings", Icon = "settings" })
+local Tab = Window:CreateTab({ Name = "Probe", Icon = "stethoscope" })
+local Group = Tab:CreateGroupbox({ Name = "One hit", Side = "Left" })
 
-local Main = AuraTab:CreateGroupbox({ Name = "Kill", Side = "Left" })
-local Timing = AuraTab:CreateGroupbox({ Name = "Timing", Side = "Right" })
-
-local AuraToggle = Main:CreateToggle({
-	Name = "Melee kill",
-	Desc = "one target at a time: radio callers and NPCs that spotted you first",
-	Flag = "AuraOn",
-	CurrentValue = false,
-	Callback = function(On)
-		setRunning(On)
-	end,
-})
-
-Main:CreateKeybind({
-	Name = "Aura key",
-	CurrentKeybind = "K",
-	Flag = "AuraKey",
+Group:Button({
+	Name = "Run probe",
+	Desc = "TP to one NPC, one Slash, one Impact, read its health. stays on the alt",
 	Callback = function()
-		AuraToggle:Set(not AuraToggle.Value)
+		task.spawn(runProbe)
 	end,
 })
 
-Main:CreateToggle({
-	Name = "NPC priority",
-	Desc = "radio callers and NPCs that spotted you go first",
-	Flag = "Priority",
-	CurrentValue = PRIORITY,
-	Callback = function(On) PRIORITY = On end,
+report = Group:Label({
+	Text = "press Run probe. it reports each step here",
 })
-
-Main:CreateToggle({
-	Name = "Attack players",
-	Desc = "players are targets too, always after the NPCs",
-	Flag = "AttackPlayers",
-	CurrentValue = ATTACK_PLAYERS,
-	Callback = function(On) ATTACK_PLAYERS = On end,
-})
-
-Main:CreateSlider({
-	Name = "TP range",
-	Desc = "how far a target can be, studs",
-	Range = { 10, 1000 },
-	Increment = 10,
-	CurrentValue = TP_RANGE,
-	Suffix = " studs",
-	Flag = "TpRange",
-	Callback = function(v) TP_RANGE = v end,
-})
-
-Main:CreateSlider({
-	Name = "Reach",
-	Desc = "manual reach. keep under the weapon's Reach in Melee.lua",
-	Range = { 2, 7 },
-	Increment = 0.5,
-	CurrentValue = REACH,
-	Suffix = " studs",
-	Flag = "Reach",
-	Callback = function(v) REACH = v end,
-})
-
-Main:CreateStatus({
-	Name = "State",
-	Style = "Row",
-	Pin = true,
-	Update = statusText,
-	UpdateRate = 0.25,
-})
-
-Timing:CreateToggle({
-	Name = "Weapon timing",
-	Desc = "Time, Delay and Reach from the Melee config of the weapon you hold. off = the sliders below",
-	Flag = "AutoTiming",
-	CurrentValue = AUTO_TIMING,
-	Callback = function(On) AUTO_TIMING = On end,
-})
-
-Timing:CreateSlider({
-	Name = "Cycle time",
-	Desc = "manual: seconds from one slash to the next",
-	Range = { 0.25, 2 },
-	Increment = 0.05,
-	CurrentValue = SWING_TIME,
-	Suffix = " s",
-	Flag = "SwingTime",
-	Callback = function(v) SWING_TIME = v end,
-})
-
-Timing:CreateSlider({
-	Name = "Slash to impact",
-	Desc = "manual: seconds between the Slash and Impact packets",
-	Range = { 0.1, 0.6 },
-	Increment = 0.01,
-	CurrentValue = SWING_DELAY,
-	Suffix = " s",
-	Flag = "SwingDelay",
-	Callback = function(v) SWING_DELAY = v end,
-})
-
-Timing:CreateSlider({
-	Name = "Settle",
-	Desc = "wait after a TP lands, before the Slash packet",
-	Range = { 0.03, 0.3 },
-	Increment = 0.01,
-	CurrentValue = SETTLE,
-	Suffix = " s",
-	Flag = "Settle",
-	Callback = function(v) SETTLE = v end,
-})
-
-Timing:CreateSlider({
-	Name = "Stream wait",
-	Desc = "how long a far TP waits for ground under it before skipping the target",
-	Range = { 0.5, 5 },
-	Increment = 0.5,
-	CurrentValue = STREAM_WAIT,
-	Suffix = " s",
-	Flag = "StreamWait",
-	Callback = function(v) STREAM_WAIT = v end,
-})
-
-Timing:CreateToggle({
-	Name = "Return home",
-	Desc = "TP back to the start spot when no target is left",
-	Flag = "ReturnHome",
-	CurrentValue = RETURN_HOME,
-	Callback = function(On) RETURN_HOME = On end,
-})
-
-SettingsTab:CreateConfigManager({ Side = "Left" })
-SettingsTab:CreateThemeManager({ Side = "Right" })
-
-Window:OnUnload(function()
-	setRunning(false)
-end)
 
 Window:LoadAutoload()
-
-Window:Notify({
-	Title = "Melee Kill",
-	Content = "TP + packets, one target at a time. Test on an alt. The status line says why it is idle.",
-	Type = "Success",
-	Duration = 6,
-})
