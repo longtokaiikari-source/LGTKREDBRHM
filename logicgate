@@ -1,4 +1,5 @@
 -- melee kill aura, focus fire. Ghost (body still) + TP fallback, packet hits, HawkTokaiLib ui
+-- targets: living enemies only. downed NPCs, ziptied hostages, dragged or taken-down NPCs are skipped
 -- executor, needs getgc and game:HttpGet
 --
 -- focus fire: the aura locks one target and keeps hitting it until it dies or stops being a target (no stand spot,
@@ -101,23 +102,23 @@ local hitStats = { kill = 0, hp = 0, alive = 0, none = 0 } -- what each hit did,
 local lastHitT = 0           -- os.clock() of the last Slash we sent, the watchdog reads it
 local idleNote = ""          -- why nothing is hit right now, for the status line
 
+-- ctrl can be nil or not the CharacterController (InventoryController replaces it while an inventory is open).
+-- Ghost does not need it. TP does, and checks for Teleport itself.
 local function getLocal()
 	local rep = ClientService.Replicator
 	local me = rep and rep.LocalActor
-	local ctrl = me and me.Controller
-	if not ctrl or not me.Alive then return nil end
-	return rep, me, ctrl
+	if not me or not me.Alive then return nil end
+	return rep, me, me.Controller
 end
 
--- the states that really stop a swing. MeleeInventory._use checks Sprinting and Locked, InventoryService refuses the
--- inventory when Downed, Rappelling, Locked or ForcedInventory. Goal, Seat, Swimming and Forced do not stop a swing,
--- so they are not checked here (the old check had them, and a stuck one froze the aura with no message)
+-- the states that stop a swing: MeleeInventory._use checks Sprinting and Locked, and a downed player has no inventory.
+-- ForcedInventory is NOT here: InventoryController sets it to true while an inventory is forced open, and only its
+-- Destroy sets it back. checking it froze both TP and Ghost after an inventory was forced open (the game's melee does not check it).
+-- Rappelling, Goal, Seat, Swimming and Forced are not here either.
 local function blockReason(me)
 	if me.Sprinting then return "Sprinting" end
 	if me.Locked then return "Locked" end
 	if me.Downed then return "Downed" end
-	if me.Rappelling then return "Rappelling" end
-	if me.ForcedInventory then return "Inventory forced" end
 	return nil
 end
 
@@ -144,7 +145,7 @@ end
 local function isDead(actor)
 	if actor.Alive == false then return true end
 	local state = actor.CurrentState
-	if (state ~= nil and state.Dead == true) or actor._diedPosition ~= nil then return true end
+	if (state ~= nil and state.Dead == true) or actor._diedPosition then return true end
 	local root = actor.RootPart
 	if root ~= nil and root.Parent == nil then return true end
 	if actor.Zombie == true then
@@ -342,9 +343,17 @@ local function tierOf(rep, actor)
 	return 3, ""
 end
 
+-- NPCs the game has taken out of the fight: downed, ziptied hostages, dragged, taken down. they are not targets.
+-- the old aura kept teleporting to the nearest of them, which never died. the states come from StateActor (ActorClass.State)
+local function outOfFight(actor)
+	if actor.Downed == true or actor.Dragged == true then return true end
+	local st = actor.CurrentState
+	return st ~= nil and (st.Downed == true or st.Hostage == true or st.Dragged == true or st.TakeDown == true)
+end
+
 -- the candidate for one actor, or nil when it is not a target right now. it carries the stand spot it found
 local function candidateFor(rep, uid, actor, body, here, range, reach, damage, params)
-	if not actor or actor == rep.LocalActor or isDead(actor) or (skip[uid] or 0) >= os.clock() then
+	if not actor or actor == rep.LocalActor or isDead(actor) or outOfFight(actor) or (skip[uid] or 0) >= os.clock() then
 		return nil
 	end
 	local tier, tag = tierOf(rep, actor)
@@ -374,7 +383,7 @@ end
 local function pick(rep, body, here, range, reach, damage, params)
 	local cands = {}
 	for uid, actor in pairs(rep.Actors) do
-		if actor ~= rep.LocalActor and not isDead(actor) and (skip[uid] or 0) < os.clock() then
+		if actor ~= rep.LocalActor and not isDead(actor) and not outOfFight(actor) and (skip[uid] or 0) < os.clock() then
 			local tier = tierOf(rep, actor)
 			local pos = tier and rep:GetActorPosition(uid)
 			if pos and (pos - body).Magnitude <= range then
@@ -530,6 +539,7 @@ local function cycle(id)
 	if not rep then
 		phase = "Idle"
 		lastTag = ""
+		idleNote = "no living local character"
 		return 0.5
 	end
 
@@ -576,6 +586,12 @@ local function cycle(id)
 	pruneHits(rep)
 
 	local ghost = MODE == "Ghost"
+	if not ghost and not (ctrl and ctrl.Teleport) then
+		phase = "Idle"
+		lastTag = ""
+		idleNote = "TP needs the character controller, switch to Ghost"
+		return 0.5
+	end
 	local body = me.SimulatedPosition
 	local here = (ghost and viewPos) or body
 	local range = ghost and GHOST_RANGE or TP_RANGE
@@ -607,16 +623,16 @@ local function cycle(id)
 		end
 		local alive = 0
 		for uid, a in pairs(rep.Actors) do
-			if a ~= rep.LocalActor and not isDead(a) then
+			if a ~= rep.LocalActor and not isDead(a) and not outOfFight(a) then
 				alive = alive + 1
 			end
 		end
 		if considered > 0 then
 			idleNote = considered .. " in range, no clear line"
 		elseif alive > 0 then
-			idleNote = alive .. " alive, none in range"
+			idleNote = alive .. " in the fight, none in range"
 		else
-			idleNote = "no enemies alive"
+			idleNote = "no enemies in the fight"
 		end
 		phase = (considered > 0) and "NoLine" or "Idle"
 		if ghost then
