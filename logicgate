@@ -65,7 +65,7 @@ local MODE = "Ghost"          -- "Ghost": stand still, the ghost walks. "TP": te
 local PRIORITY = true         -- rank radio callers and NPCs that spotted you first
 local ATTACK_PLAYERS = true   -- players are targets too, always last
 local AUTO_TIMING = true      -- Time / Delay / Reach / Damage from the weapon's Melee config
-local GHOST_RANGE = 150       -- ghost leash: targets must be this close to your body, studs
+local GHOST_RANGE = 200       -- ghost leash: targets must be this close to your body, studs. the map streams in about 200 around you
 local SPOOF_SPEED = 16        -- studs per second the ghost walks. 0 = jump. ~ a bot's sprint speed in BotPresets
 local TP_RANGE = 1000         -- TP mode: how far we look for a target and TP to it, studs
 local REACH = 4.5             -- manual: keep under Melee.lua Reach for your weapon
@@ -98,6 +98,8 @@ local pauseUntil = 0          -- after a correction the aura waits before it spo
 local corrections = {}        -- os.clock() of each correction
 local lockUid = nil          -- the target we are focused on. kept until it dies or stops being a target
 local hitStats = { kill = 0, hp = 0, alive = 0, none = 0 } -- what each hit did, measured 0.6s later
+local lastHitT = 0           -- os.clock() of the last Slash we sent, the watchdog reads it
+local idleNote = ""          -- why nothing is hit right now, for the status line
 
 local function getLocal()
 	local rep = ClientService.Replicator
@@ -107,9 +109,16 @@ local function getLocal()
 	return rep, me, ctrl
 end
 
-local function blocked(me, ctrl)
-	-- MeleeInventory._use does not swing while Sprinting or Locked either
-	return me.Seat or me.Downed or me.Swimming or me.Locked or me.Forced or me.Sprinting or ctrl.Goal ~= nil
+-- the states that really stop a swing. MeleeInventory._use checks Sprinting and Locked, InventoryService refuses the
+-- inventory when Downed, Rappelling, Locked or ForcedInventory. Goal, Seat, Swimming and Forced do not stop a swing,
+-- so they are not checked here (the old check had them, and a stuck one froze the aura with no message)
+local function blockReason(me)
+	if me.Sprinting then return "Sprinting" end
+	if me.Locked then return "Locked" end
+	if me.Downed then return "Downed" end
+	if me.Rappelling then return "Rappelling" end
+	if me.ForcedInventory then return "Inventory forced" end
+	return nil
 end
 
 -- the melee you hold (the replicator object, it has Slash and Impact), or nil
@@ -392,12 +401,25 @@ end
 -- one Slash, one Impact
 local function strike(timing, primary, primaryUid)
 	Network:FireServer("InventoryAction", "Slash", math.random(1, 3))
+	lastHitT = os.clock()
 
 	task.wait(timing.delay)
 
 	local head = headOf(primary)
 	if head and not isDead(primary) then
 		Network:FireServer("InventoryAction", "Impact", v3t(head.Position), primary.UID, head.Name)
+		local hpBefore = primary.Health
+		task.delay(0.6, function()
+			if isDead(primary) then
+				hitStats.kill = hitStats.kill + 1
+			elseif type(hpBefore) == "number" and type(primary.Health) == "number" and primary.Health < hpBefore then
+				hitStats.hp = hitStats.hp + 1
+			else
+				hitStats.alive = hitStats.alive + 1
+			end
+		end)
+	else
+		hitStats.none = hitStats.none + 1
 	end
 
 	hitsOn[primaryUid] = (hitsOn[primaryUid] or 0) + 1
@@ -538,8 +560,9 @@ local function cycle(id)
 		phase = "Paused"
 		return 0.2
 	end
-	if blocked(me, ctrl) then
-		phase = "Blocked"
+	local why = blockReason(me)
+	if why then
+		phase = "Blocked: " .. why
 		return 0.2
 	end
 
@@ -576,6 +599,25 @@ local function cycle(id)
 
 	if not t then
 		lastTag = ""
+		-- nothing hit for 8 seconds: the skip list and the hit counts may be what is freezing it. forget them
+		if os.clock() - lastHitT > 8 then
+			skip = {}
+			hitsOn = {}
+			lastHitT = os.clock()
+		end
+		local alive = 0
+		for uid, a in pairs(rep.Actors) do
+			if a ~= rep.LocalActor and not isDead(a) then
+				alive = alive + 1
+			end
+		end
+		if considered > 0 then
+			idleNote = considered .. " in range, no clear line"
+		elseif alive > 0 then
+			idleNote = alive .. " alive, none in range"
+		else
+			idleNote = "no enemies alive"
+		end
 		phase = (considered > 0) and "NoLine" or "Idle"
 		if ghost then
 			walkBack(me)
@@ -624,7 +666,7 @@ local function run(id)
 	if me then
 		viewStop(me)
 	end
-	if MODE == "TP" and home and RETURN_HOME and rep and not blocked(me, ctrl) then
+	if MODE == "TP" and home and RETURN_HOME and rep and blockReason(me) == nil then
 		pcall(moveTo, rep, me, ctrl, home)
 	end
 	home = nil
@@ -643,6 +685,7 @@ setRunning = function(on)
 		corrections = {}
 		lockUid = nil
 		hitStats = { kill = 0, hp = 0, alive = 0, none = 0 }
+		lastHitT = os.clock()
 		ensureWalker()
 		task.spawn(run, active)
 	end
@@ -654,13 +697,13 @@ local function statusBase()
 	if phase == "Walk" then return "<Warning>Walking the ghost" .. tag .. "</Warning>" end
 	if phase == "Ghost" then return "<Success>Ghost hit" .. tag .. "</Success>" end
 	if phase == "Hit" then return "<Success>Hitting" .. tag .. "</Success>" end
-	if phase == "NoLine" then return "<Warning>No clear line, corpses in the way</Warning>" end
+	if phase == "NoLine" then return "<Warning>No clear line: " .. idleNote .. "</Warning>" end
 	if phase == "Corrected" then return "<Error>Server moved you, pausing</Error>" end
 	if phase == "Paused" then return "<Warning>Paused after a correction</Warning>" end
 	if phase == "Skip" then return "<Warning>Skipped</Warning>" end
-	if phase == "Blocked" then return "<Warning>Blocked</Warning>" end
+	if string.sub(phase, 1, 7) == "Blocked" then return "<Warning>" .. phase .. "</Warning>" end
 	if phase == "NoMelee" then return "<Warning>Hold a melee</Warning>" end
-	return "<Muted>Idle</Muted>"
+	return "<Muted>Idle: " .. idleNote .. "</Muted>"
 end
 
 local function statusText()
