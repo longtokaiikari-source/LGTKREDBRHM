@@ -1,26 +1,22 @@
--- melee kill aura v4, fast + stays in reach. Ghost (body still) + TP fallback, packet hits, HawkTokaiLib ui
+-- melee kill aura, focus fire. Ghost (body still) + TP fallback, packet hits, HawkTokaiLib ui
 -- executor, needs getgc and game:HttpGet
 --
--- why the old one stopped after 1-2 kills (from MTC):
---   Ragdoll.lua puts ragdoll parts in PhysicsGroup.BulletCast, and the melee ray is cast in BulletCast too
---   (MeleeInventoryReplicator.new: CollisionGroup = BulletCast, ignores the camera and the attacker's Character).
---   so a corpse between you and the next target blocks the line, exactly like it does in game. the old stand spot was
---   always on your side of the target, so a corpse in the cluster blocked everything behind it.
---   this version searches 24 stand spots around the target (12 angles, 2 radii), keeps the ones with ground and a clear
---   line to the head, and takes the one nearest to where the ghost already is.
---
--- timing: Time, Delay, Reach, Damage of the weapon you hold, from the Melee config (keyed by the replicator's _build).
---   AUTO_TIMING off uses the sliders. Time is the slash-to-slash gap, Delay the slash-to-impact gap, same as _use.
+-- focus fire: the aura locks one target and keeps hitting it until it dies or stops being a target (no stand spot,
+--   out of range, skipped after HIT_LIMIT hits, or no longer a valid actor). only then it picks the next one.
+--   one Slash and one Impact per swing, on that one target. no multi-hit.
+-- pick order when nothing is locked: tier (radio + spotted, spotted, radio, other NPC, player), then distance from the ghost.
 --
 -- Ghost mode, the body never moves:
---   SimulatedPosition   : your body
---   ForceNextPosition   : the ghost. Firmenexposition = set + send, Force next position = the game's tick consumes it
+--   SimulatedPosition   : your body (the controller writes it, we never touch it)
 --   ServerPosition      : the target's spot, Replicator:GetActorPosition (ServerPosition unless UseClient)
+--   ForceNextPosition   : the ghost spot. Firmenexposition = set and send now, Force next position = the game's tick
+--                         sends it and clears it, so we set it again every 20ms and every tick sends the ghost
 --   CharacterController : state only (Goal, Seat, Downed...). Teleport only in TP mode
 --   then the packets, same as MeleeInventory._use: Slash, wait Delay, Impact {head pos, actor UID, "Head"}
 --
--- MULTI_HIT (experimental): one Slash, then an Impact on every other target in reach that is in line. the server may
---   accept it or ignore the extra Impacts. not verified, server code is not in the dump.
+-- timing: Time, Delay, Reach, Damage of the weapon you hold, from the Melee config (keyed by the replicator's _build).
+--   AUTO_TIMING off uses the sliders.
+-- line checks use the default collision group (see losParams). corpses block the line, like in game.
 --
 -- lib     : longtokaiikari-source/HawkTokaiLib at commit f3e9f15 (Source.luau and addons/Config.luau, reviewed)
 -- icons   : Footagesus/Icons at commit 46d30c1, data-only file
@@ -34,7 +30,6 @@ local LIB = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLi
 -- shared.import is nil after boot (Flux_client.lua), so the objects are found in memory
 --   ClientService : has Clients + SquadChanged, .Replicator is the ReplicatorService instance
 --   Network       : has _events + _functions + _key, FireServer / FireUnreliableServer
---   GameEnum      : the Enum module (ActionType, PhysicsGroup), the same table MeleeInventory uses
 --   MELEE_CFG     : Melee.lua, the table keyed by weapon build (Tomahawk, M9_Bayonet...)
 local function find(pred)
 	for _, v in pairs(getgc(true)) do
@@ -57,10 +52,6 @@ if not (ClientService and Network) then
 	return
 end
 
-local GameEnum = find(function(t)
-	return rawget(t, "PhysicsGroup") ~= nil and rawget(t, "ActionType") ~= nil
-end)
-local BULLET_GROUP = GameEnum and GameEnum.PhysicsGroup and GameEnum.PhysicsGroup.BulletCast
 local MELEE_CFG = find(function(t)
 	return rawget(t, "M9_Bayonet") ~= nil and rawget(t, "Tomahawk") ~= nil
 end)
@@ -74,7 +65,6 @@ local MODE = "Ghost"          -- "Ghost": stand still, the ghost walks. "TP": te
 local PRIORITY = true         -- rank radio callers and NPCs that spotted you first
 local ATTACK_PLAYERS = true   -- players are targets too, always last
 local AUTO_TIMING = true      -- Time / Delay / Reach / Damage from the weapon's Melee config
-local MULTI_HIT = false       -- experimental: one Slash, Impacts on every target in reach that is in line
 local GHOST_RANGE = 150       -- ghost leash: targets must be this close to your body, studs
 local SPOOF_SPEED = 16        -- studs per second the ghost walks. 0 = jump. ~ a bot's sprint speed in BotPresets
 local TP_RANGE = 1000         -- TP mode: how far we look for a target and TP to it, studs
@@ -106,6 +96,8 @@ local lastBody = nil          -- ghost mode: the body position last cycle, a jum
 local lastBodyT = 0
 local pauseUntil = 0          -- after a correction the aura waits before it spoofs again
 local corrections = {}        -- os.clock() of each correction
+local lockUid = nil          -- the target we are focused on. kept until it dies or stops being a target
+local hitStats = { kill = 0, hp = 0, alive = 0, none = 0 } -- what each hit did, measured 0.6s later
 
 local function getLocal()
 	local rep = ClientService.Replicator
@@ -153,15 +145,6 @@ local function isDead(actor)
 	return type(hp) == "number" and hp <= 0
 end
 
--- hits this actor still needs, from its Health and the weapon Damage. zombies carry a limb table, so they get a guess
-local function estHits(actor, damage)
-	local hp = actor.Health
-	if type(hp) == "number" and damage and damage > 0 then
-		return math.max(1, math.ceil(hp / damage))
-	end
-	return actor.Zombie == true and 2 or 3
-end
-
 -- ReplicatorService.Update does: if _lastReplicate < tick() then send ForceNextPosition or SimulatedPosition,
 -- clear ForceNextPosition, _lastReplicate = now + 0.1. this is the same thing, run now
 local function expose(rep, me)
@@ -181,8 +164,9 @@ local function tpTo(rep, me, ctrl, cf)
 	expose(rep, me)
 end
 
--- raycast params for line and ground checks, the same as the game's melee ray: our character and the camera are ignored
--- and the BulletCast group is used, so ragdolled corpses block the line like they do in game
+-- raycast params for line and ground checks. our character and the camera are ignored. the default collision group is
+-- used on purpose: the version that set CollisionGroup = BulletCast (9) got an empty ground check in the test model,
+-- so no target ever got a stand spot. corpses still block the line, their parts are ordinary collidable parts.
 local function losParams(me)
 	local p = RaycastParams.new()
 	p.FilterType = Enum.RaycastFilterType.Exclude
@@ -191,9 +175,6 @@ local function losParams(me)
 		ignore[#ignore + 1] = me.Character
 	end
 	p.FilterDescendantsInstances = ignore
-	if BULLET_GROUP then
-		p.CollisionGroup = BULLET_GROUP
-	end
 	return p
 end
 
@@ -309,6 +290,7 @@ end
 local function onCorrection(me)
 	lastRev = me and (me.TeleportRevision or 0) or lastRev
 	viewStop(me)
+	lockUid = nil
 	pauseUntil = os.clock() + 3
 	local now = os.clock()
 	local recent = {}
@@ -351,59 +333,64 @@ local function tierOf(rep, actor)
 	return 3, ""
 end
 
--- leash: range is measured from the body. order: tier, then fewest hits left, then distance from the ghost.
--- the first 8 that have a stand spot win. returns the target and the full list (for MULTI_HIT)
+-- the candidate for one actor, or nil when it is not a target right now. it carries the stand spot it found
+local function candidateFor(rep, uid, actor, body, here, range, reach, damage, params)
+	if not actor or actor == rep.LocalActor or isDead(actor) or (skip[uid] or 0) >= os.clock() then
+		return nil
+	end
+	local tier, tag = tierOf(rep, actor)
+	if not tier then
+		return nil
+	end
+	local pos = rep:GetActorPosition(uid)
+	if not pos or (pos - body).Magnitude > range then
+		return nil
+	end
+	local head = headOf(actor)
+	if not head or not actor.Character then
+		return nil
+	end
+	local stand = standFor(pos, head, actor.Character, here, reach, params)
+	if not stand then
+		return nil
+	end
+	return {
+		uid = uid, actor = actor, pos = pos, tier = tier, tag = tag,
+		dist = (pos - here).Magnitude, head = head, stand = stand,
+	}
+end
+
+-- nothing locked: the best target by tier, then by distance from the ghost (less walking). the 8 best are tried.
+-- returns the target and how many were in range at all (for the status line)
 local function pick(rep, body, here, range, reach, damage, params)
-	local now = os.clock()
-	local list = {}
+	local cands = {}
 	for uid, actor in pairs(rep.Actors) do
-		if actor ~= rep.LocalActor and not isDead(actor) and (skip[uid] or 0) < now then
-			local tier, tag = tierOf(rep, actor)
+		if actor ~= rep.LocalActor and not isDead(actor) and (skip[uid] or 0) < os.clock() then
+			local tier = tierOf(rep, actor)
 			local pos = tier and rep:GetActorPosition(uid)
 			if pos and (pos - body).Magnitude <= range then
-				list[#list + 1] = {
-					uid = uid, actor = actor, pos = pos, tier = tier, tag = tag,
-					hits = estHits(actor, damage), dist = (pos - here).Magnitude, head = headOf(actor),
-				}
+				cands[#cands + 1] = { uid = uid, actor = actor, tier = tier, dist = (pos - here).Magnitude }
 			end
 		end
 	end
-	table.sort(list, function(a, b)
-		if a.tier ~= b.tier then return a.tier < b.tier end
-		if a.hits ~= b.hits then return a.hits < b.hits end
+	table.sort(cands, function(a, b)
+		if a.tier ~= b.tier then
+			return a.tier < b.tier
+		end
 		return a.dist < b.dist
 	end)
-
-	for i = 1, math.min(#list, 8) do
-		local c = list[i]
-		if c.head and c.actor.Character then
-			local stand = standFor(c.pos, c.head, c.actor.Character, here, reach, params)
-			if stand then
-				c.stand = stand
-				return c, list
-			end
+	for i = 1, math.min(#cands, 8) do
+		local c = candidateFor(rep, cands[i].uid, cands[i].actor, body, here, range, reach, damage, params)
+		if c then
+			return c, #cands
 		end
 	end
-	return nil, list
+	return nil, #cands
 end
 
--- MULTI_HIT only: the other targets in reach of 'from' that are in line, at most 3
-local function extrasFor(list, primaryUid, from, reach, params)
-	local out = {}
-	if not MULTI_HIT then return out end
-	for _, c in ipairs(list) do
-		if #out >= 3 then break end
-		if c.uid ~= primaryUid and c.head and c.actor.Character and not isDead(c.actor)
-			and (c.pos - from).Magnitude <= reach - 0.5
-			and visible(from + Vector3.new(0, 2.5, 0), c.head, params, c.actor.Character) then
-			out[#out + 1] = c
-		end
-	end
-	return out
-end
-
--- one swing, the same packets MeleeInventory._use sends: Slash, wait Delay, Impact on the primary (and the extras)
-local function strike(timing, primary, primaryUid, extras)
+-- one swing, the same packets MeleeInventory._use sends: Slash, wait Delay, Impact on the target we are focused on.
+-- one Slash, one Impact
+local function strike(timing, primary, primaryUid)
 	Network:FireServer("InventoryAction", "Slash", math.random(1, 3))
 
 	task.wait(timing.delay)
@@ -411,12 +398,6 @@ local function strike(timing, primary, primaryUid, extras)
 	local head = headOf(primary)
 	if head and not isDead(primary) then
 		Network:FireServer("InventoryAction", "Impact", v3t(head.Position), primary.UID, head.Name)
-	end
-	for _, c in ipairs(extras) do
-		local h = c.head
-		if h and not isDead(c.actor) then
-			Network:FireServer("InventoryAction", "Impact", v3t(h.Position), c.actor.UID, h.Name)
-		end
 	end
 
 	hitsOn[primaryUid] = (hitsOn[primaryUid] or 0) + 1
@@ -436,8 +417,8 @@ local function pruneHits(rep)
 	end
 end
 
--- ghost: walk the ghost to a stand spot that sees the head, then the swing from there
-local function ghostAttack(id, rep, me, t, timing, list, params)
+-- ghost: walk to the focused target's stand spot, hold there, strike. called again every cycle while it is locked
+local function ghostAttack(id, rep, me, t, timing, params)
 	local body = me.SimulatedPosition
 	if not viewPos then
 		viewPos = body
@@ -488,19 +469,19 @@ local function ghostAttack(id, rep, me, t, timing, list, params)
 	if not viewPos or (viewPos - pos).Magnitude > reachIn
 		or not visible(viewPos + Vector3.new(0, 2.5, 0), t.head, params, t.actor.Character) then
 		skip[t.uid] = os.clock() + 2
+		lockUid = nil
 		phase = "Skip"
 		return 0.05
 	end
 
 	phase = "Ghost"
 	task.wait(timing.settle)
-	local extras = extrasFor(list, t.uid, viewPos, timing.reach, params)
-	strike(timing, t.actor, t.uid, extras)
+	strike(timing, t.actor, t.uid)
 	return math.max(0, timing.time - timing.delay)
 end
 
--- TP mode: teleport next to the target, then the same swing
-local function tpAttack(rep, me, ctrl, t, timing, list, params)
+-- TP mode: teleport next to the focused target, then the same swing
+local function tpAttack(rep, me, ctrl, t, timing, params)
 	viewStop(me)
 	phase = "Hit"
 	home = home or me.CFrame
@@ -511,13 +492,13 @@ local function tpAttack(rep, me, ctrl, t, timing, list, params)
 		local cf = CFrame.lookAt(t.stand, t.pos)
 		if not moveTo(rep, me, ctrl, cf) then
 			skip[t.uid] = os.clock() + 5
+			lockUid = nil
 			phase = "Skip"
 			return 0.1
 		end
 		task.wait(timing.settle)
 	end
-	local extras = extrasFor(list, t.uid, me.SimulatedPosition, timing.reach, params)
-	strike(timing, t.actor, t.uid, extras)
+	strike(timing, t.actor, t.uid)
 	return math.max(0, timing.time - timing.delay)
 end
 
@@ -574,11 +555,28 @@ local function cycle(id)
 	local ghost = MODE == "Ghost"
 	local body = me.SimulatedPosition
 	local here = (ghost and viewPos) or body
+	local range = ghost and GHOST_RANGE or TP_RANGE
 	local params = losParams(me)
-	local t, list = pick(rep, body, here, ghost and GHOST_RANGE or TP_RANGE, timing.reach, timing.damage, params)
+
+	-- keep the target we are focused on until it dies or stops being a target
+	local t = nil
+	if lockUid then
+		t = candidateFor(rep, lockUid, rep.Actors[lockUid], body, here, range, timing.reach, timing.damage, params)
+		if not t then
+			lockUid = nil
+		end
+	end
+	local considered = 0
+	if not t then
+		t, considered = pick(rep, body, here, range, timing.reach, timing.damage, params)
+		if t then
+			lockUid = t.uid
+		end
+	end
+
 	if not t then
 		lastTag = ""
-		phase = (#list > 0) and "NoLine" or "Idle"
+		phase = (considered > 0) and "NoLine" or "Idle"
 		if ghost then
 			walkBack(me)
 		elseif home then
@@ -592,9 +590,9 @@ local function cycle(id)
 
 	lastTag = t.tag
 	if ghost then
-		return ghostAttack(id, rep, me, t, timing, list, params)
+		return ghostAttack(id, rep, me, t, timing, params)
 	end
-	return tpAttack(rep, me, ctrl, t, timing, list, params)
+	return tpAttack(rep, me, ctrl, t, timing, params)
 end
 
 local function run(id)
@@ -643,12 +641,14 @@ setRunning = function(on)
 		lastRev = nil
 		lastBody = nil
 		corrections = {}
+		lockUid = nil
+		hitStats = { kill = 0, hp = 0, alive = 0, none = 0 }
 		ensureWalker()
 		task.spawn(run, active)
 	end
 end
 
-local function statusText()
+local function statusBase()
 	if not running then return "<Muted>Off</Muted>" end
 	local tag = lastTag ~= "" and (" " .. lastTag) or ""
 	if phase == "Walk" then return "<Warning>Walking the ghost" .. tag .. "</Warning>" end
@@ -661,6 +661,15 @@ local function statusText()
 	if phase == "Blocked" then return "<Warning>Blocked</Warning>" end
 	if phase == "NoMelee" then return "<Warning>Hold a melee</Warning>" end
 	return "<Muted>Idle</Muted>"
+end
+
+local function statusText()
+	local base = statusBase()
+	if running then
+		base = base .. string.format("<Muted> | kill %d, hp %d, alive %d, none %d</Muted>",
+			hitStats.kill, hitStats.hp, hitStats.alive, hitStats.none)
+	end
+	return base
 end
 
 -- ============================================================ ui (HawkTokaiLib)
@@ -785,14 +794,6 @@ Timing:CreateToggle({
 	Flag = "AutoTiming",
 	CurrentValue = AUTO_TIMING,
 	Callback = function(On) AUTO_TIMING = On end,
-})
-
-Timing:CreateToggle({
-	Name = "Multi hit (experimental)",
-	Desc = "one Slash, Impacts on every target in reach and in line. the server may ignore the extra ones",
-	Flag = "MultiHit",
-	CurrentValue = MULTI_HIT,
-	Callback = function(On) MULTI_HIT = On end,
 })
 
 Timing:CreateSlider({
