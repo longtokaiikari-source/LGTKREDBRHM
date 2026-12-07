@@ -1,23 +1,25 @@
--- melee probe. one NPC, one hit, every step reported. run it on an alt, against a bot you are allowed to test on.
--- executor, needs getgc and game:HttpGet. press "Run probe", read the report, send it back.
+-- melee kill aura, burst packets, Ghost (stand still) + TP fallback, HawkTokaiLib ui (executor, needs getgc and game:HttpGet)
 --
--- what it does, in order (the same chain the aura uses):
---   [1] the live objects (ClientService, Network)
---   [2] your character and its controller (ctrl:Teleport is needed for TP)
---   [3] the melee you hold (Slash and Impact must exist on it)
---   [4] the nearest living NPC that is still in the fight, its health
---   [5] a stand spot next to it: on ground and with a clear line to its head
---   [6] TP there (ctrl:Teleport + ForceNextPosition), wait for ground under you
---   [7] one Slash, wait Delay, one Impact with the head position, actor UID and "Head"
---   [8] the NPC's health 0.8 s later. a lower number means the server applied the hit
---   [9] TP back to where you started
+-- one burst = PACKETS packets, half Slash and half Impact:
+--   every Slash packet goes out together, then after Delay every Impact packet
+--   Impact = {head pos, actor UID, "Head"}, the same packet MeleeInventory._use sends
+--   a burst covers every target in reach of one spot. with fewer targets than pairs, the nearest repeats (Repeat target)
 --
--- reading the result:
---   health went down           -> the server applied the hit. the aura's hits are fine, look at picking or timing
---   health unchanged           -> the server did NOT apply the hit. the packets or the position are what it rejects
---   health not readable        -> the NPC's Health has no number field here. the result cannot be read
---   a step says "stop"         -> that step is where the aura stalls. report that line
+-- Ghost mode keeps the body still: ForceNextPosition holds a spot 3.5 studs from the primary target, so every
+-- replicate sends that spot while the burst goes out. TP mode teleports there with CharacterController:Teleport.
+--
+-- lib     : longtokaiikari-source/HawkTokaiLib at commit f3e9f15 (Source.luau and addons/Config.luau, reviewed)
+-- icons   : Footagesus/Icons at commit 46d30c1, data-only file
+-- skipped : Loader.luau, RunProtected, Home (Home calls ipinfo.io)
 
+local LIB_REF = "f3e9f15c2aac1c6227cf0cb43ff5c390a15c9470"
+local ICONS_REF = "46d30c19ba7bc601d6ec794a48dc3a89568b1eec"
+local LIB = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/" .. LIB_REF .. "/"
+
+-- ============================================================ live game objects (before any download)
+-- shared.import is nil after boot (Flux_client.lua), so the objects are found in memory
+--   ClientService : has Clients + SquadChanged, .Replicator is the ReplicatorService instance
+--   Network       : has _events + _functions + _key, FireServer / FireUnreliableServer
 local function find(pred)
 	for _, v in pairs(getgc(true)) do
 		if type(v) == "table" and pred(v) then
@@ -32,66 +34,58 @@ end)
 local Network = find(function(t)
 	return rawget(t, "_events") ~= nil and rawget(t, "_functions") ~= nil and rawget(t, "_key") ~= nil
 end)
-local MELEE_CFG = find(function(t)
-	return rawget(t, "M9_Bayonet") ~= nil and rawget(t, "Tomahawk") ~= nil
-end)
 
-local LIB_REF = "f3e9f15c2aac1c6227cf0cb43ff5c390a15c9470"
-local ICONS_REF = "46d30c19ba7bc601d6ec794a48dc3a89568b1eec"
-local LIB = "https://raw.githubusercontent.com/longtokaiikari-source/HawkTokaiLib/" .. LIB_REF .. "/"
-
-local SETTLE = 0.1
-local STREAM_WAIT = 2
-local RANGE = 200
+if not (ClientService and Network) then
+	warn("[melee kill] missing live objects. ClientService=" .. tostring(ClientService ~= nil)
+		.. " Network=" .. tostring(Network ~= nil))
+	return
+end
 
 local function v3t(v)
-	return { v.X, v.Y, v.Z }
+	return { v.X, v.Y, v.Z } -- same as ReplicatedStorage/Shared/Utils/vector3toTable
 end
+
+-- ============================================================ settings the ui writes
+local MODE = "Ghost"       -- "Ghost": stand still, spoof the replicated position. "TP": teleport next to the target
+local PACKETS = 20         -- packets per burst, half Slash and half Impact. 2 to 30
+local REPEAT_TARGET = true -- fill the burst by hitting the same target again when fewer targets are in reach
+local GHOST_RANGE = 150    -- ghost reach from where you stand, studs. a bigger jump on the wire is easier to catch
+local TP_RANGE = 1000      -- TP mode: how far we look for a target and TP to it, studs
+local REACH = 4.5          -- keep under Melee.lua Reach for your weapon
+local SWING_DELAY = 0.25   -- Melee.lua Delay: slash to impact
+local SWING_TIME = 0.5     -- seconds from one burst to the next. below SWING_DELAY does nothing
+local SETTLE = 0.08        -- after the spoof or TP is sent, wait before the burst so it lands first
+local STREAM_WAIT = 2      -- TP mode: seconds to wait for ground under the TP spot before skipping the target
+local RETURN_HOME = true   -- TP mode: TP back to the start spot when no target is left
+
+-- ============================================================ state
+local running = false
+local active = 0           -- generation id, a stale loop exits when it no longer matches
+local home = nil           -- TP mode: CFrame to return to
+local phase = "Off"        -- Off / Idle / Hit / Ghost / Blocked / NoMelee / Skip, read by the status line
+local skip = {}            -- actor uid -> os.clock() until which it is ignored
+local spoofToken = 0       -- bumps every time a spoof starts or stops, the old spoof loop sees it and exits
 
 local function getLocal()
-	local rep = ClientService and ClientService.Replicator
+	local rep = ClientService.Replicator
 	local me = rep and rep.LocalActor
-	if not me or not me.Alive then return nil end
-	return rep, me, me.Controller
+	local ctrl = me and me.Controller
+	if not ctrl or not me.Alive then return nil end
+	return rep, me, ctrl
 end
 
-local function heldMelee(me)
+local function blocked(me, ctrl)
+	-- MeleeInventory._use does not swing while Sprinting or Locked either
+	return me.Seat or me.Downed or me.Swimming or me.Locked or me.Forced or me.Sprinting or ctrl.Goal ~= nil
+end
+
+local function holdingMelee(me)
 	local held = me._equipped and me._inventory and me._inventory[me._equipped]
-	if held and held.Slash ~= nil and held.Impact ~= nil then
-		return held
-	end
-	return nil
+	return held and held.Slash ~= nil and held.Impact ~= nil
 end
 
-local function timingFor(held)
-	local cfg = MELEE_CFG and held._build and MELEE_CFG[held._build]
-	if cfg and cfg.Time and cfg.Delay and cfg.Reach then
-		return { time = cfg.Time, delay = cfg.Delay, reach = cfg.Reach }
-	end
-	return { time = 0.5, delay = 0.25, reach = 4.5 }
-end
-
--- dead by the game's own rules
-local function deadNow(a)
-	if a.Alive == false then return true end
-	if a.Zombie == true and not a.Health then return true end
-	return false
-end
-
--- taken out of the fight by the game
-local function outOfFight(a)
-	if a.Downed == true or a.Dragged == true then return true end
-	local st = a.CurrentState
-	return st ~= nil and (st.Downed == true or st.Hostage == true or st.Dragged == true or st.TakeDown == true)
-end
-
--- the health the client can read: a number, or the Ability number of a zombie's limb table
-local function healthOf(a)
-	if type(a.Health) == "number" then return a.Health end
-	if type(a.Health) == "table" and type(a.Health.Ability) == "number" then return a.Health.Ability end
-	return nil
-end
-
+-- ReplicatorService.Update does: if _lastReplicate < tick() then send ForceNextPosition or SimulatedPosition,
+-- clear ForceNextPosition, _lastReplicate = now + 0.1. this is the same thing, run now
 local function expose(rep, me)
 	local now = tick()
 	local p = me.ForceNextPosition or me.SimulatedPosition
@@ -102,29 +96,38 @@ local function expose(rep, me)
 	rep._lastReplicate = now + 0.1
 end
 
+-- TP mode only. CharacterController:Teleport moves the body, keepVehicle = true so it does not detach us
 local function tpTo(rep, me, ctrl, cf)
 	ctrl:Teleport(cf, true)
 	me.ForceNextPosition = cf.Position
 	expose(rep, me)
 end
 
+-- a spot REACH - 1 from the target on our side, facing them, at their level
+local function standCF(me, pos)
+	local here = me.SimulatedPosition
+	local flat = Vector3.new(here.X - pos.X, 0, here.Z - pos.Z)
+	if flat.Magnitude < 0.01 then
+		flat = Vector3.new(0, 0, 1)
+	end
+	local base = Vector3.new(pos.X, pos.Y, pos.Z)
+	return CFrame.lookAt(base + flat.Unit * (REACH - 1), base)
+end
+
+-- raycast params that ignore our own character. other characters still block the line, like they block a real hit
 local function losParams(me)
 	local p = RaycastParams.new()
 	p.FilterType = Enum.RaycastFilterType.Exclude
-	local ignore = { workspace.CurrentCamera }
-	if me.Character then
-		ignore[#ignore + 1] = me.Character
-	end
-	p.FilterDescendantsInstances = ignore
+	p.FilterDescendantsInstances = me.Character and { me.Character } or {}
 	return p
 end
 
-local function headOf(a)
-	local head = a.Parts and a.Parts.Head
+-- the head is the hit part. the game only ever sends a part that is a child of the actor's Character
+local function headOf(actor)
+	local head = actor.Parts and actor.Parts.Head
 	if head and head:IsA("BasePart") then
 		return head
 	end
-	return nil
 end
 
 local function visible(origin, head, params, character)
@@ -136,152 +139,235 @@ local function groundUnder(pos, params)
 	return workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -80, 0), params) ~= nil
 end
 
--- 24 points around the target at the weapon's reach, nearest to 'from' first. ground under it and a line to the head
-local function standFor(pos, head, character, from, reach, params)
-	local base = Vector3.new(pos.X, pos.Y, pos.Z)
-	local cands = {}
-	for _, r in ipairs({ reach - 1, reach - 2.5 }) do
-		if r > 1 then
-			for k = 0, 11 do
-				local ang = k * math.pi / 6
-				cands[#cands + 1] = base + Vector3.new(math.cos(ang) * r, 0, math.sin(ang) * r)
+-- TP mode: TP to cf, then hold it until there is ground under it (the map streams in around the body)
+local function moveTo(rep, me, ctrl, cf)
+	local params = losParams(me)
+	tpTo(rep, me, ctrl, cf)
+	local started = os.clock()
+	while not groundUnder(cf.Position, params) do
+		if os.clock() - started > STREAM_WAIT then
+			return false
+		end
+		task.wait(0.1)
+		tpTo(rep, me, ctrl, cf)
+	end
+	return true
+end
+
+-- Ghost mode. the spot goes out on the wire right away, and the loop keeps ForceNextPosition set, so each game
+-- tick sends the spot instead of the real position. the body does not move and the controller is not called
+local function startSpoof(rep, me, spot)
+	spoofToken = spoofToken + 1
+	local my = spoofToken
+	me.ForceNextPosition = spot
+	expose(rep, me)
+	task.spawn(function()
+		while spoofToken == my do
+			me.ForceNextPosition = spot
+			task.wait(0.02)
+		end
+	end)
+end
+
+local function stopSpoof(me)
+	spoofToken = spoofToken + 1
+	if me then
+		-- the next tick sends SimulatedPosition, and the body never left
+		me.ForceNextPosition = nil
+	end
+end
+
+-- the primary target sets the spot: where we stand when it is already in reach, otherwise a spot REACH - 1 from it.
+-- every other target in reach of that same spot, with a clear line to its head, joins the burst
+local function plan(rep, me, range)
+	local here = me.SimulatedPosition
+	local params = losParams(me)
+	local now = os.clock()
+	local list = {}
+	for uid, actor in pairs(rep.Actors) do
+		if actor ~= rep.LocalActor and actor.Alive and (skip[uid] or 0) < now then
+			local pos = rep:GetActorPosition(uid)
+			if pos then
+				local d = (pos - here).Magnitude
+				if d <= range then
+					list[#list + 1] = { uid = uid, actor = actor, pos = pos, dist = d, inReach = d <= REACH - 0.5 }
+				end
 			end
 		end
 	end
-	table.sort(cands, function(x, y)
-		return (x - from).Magnitude < (y - from).Magnitude
+	table.sort(list, function(a, b)
+		if a.inReach ~= b.inReach then
+			return a.inReach
+		end
+		return a.dist < b.dist
 	end)
-	for _, p in ipairs(cands) do
-		if groundUnder(p, params) and visible(p + Vector3.new(0, 2.5, 0), head, params, character) then
-			return p
+
+	for i = 1, math.min(#list, 12) do
+		local c = list[i]
+		local head = headOf(c.actor)
+		if head and c.actor.Character then
+			local spot = (not c.inReach) and standCF(me, c.pos) or nil
+			local origin = (spot and spot.Position or here) + Vector3.new(0, 2.5, 0)
+			if visible(origin, head, params, c.actor.Character) then
+				local group = { { uid = c.uid, actor = c.actor } }
+				for j = 1, math.min(#list, 40) do
+					local o = list[j]
+					if j ~= i then
+						local oh = headOf(o.actor)
+						if oh and o.actor.Character and (oh.Position - origin).Magnitude <= REACH - 0.5 then
+							if visible(origin, oh, params, o.actor.Character) then
+								group[#group + 1] = { uid = o.uid, actor = o.actor }
+							end
+						end
+					end
+				end
+				return { spot = spot, group = group }
+			end
 		end
 	end
 	return nil
 end
 
--- ============================================================ the probe
-local report
-local function runProbe()
-	local out = {}
-	local function say(s)
-		table.insert(out, s)
-		if report then
-			report:Set(table.concat(out, "\n"))
+-- count hits from the group. with fewer targets than count, the list starts again from the nearest one
+local function buildBurst(group, count)
+	local n = #group
+	if not REPEAT_TARGET then
+		count = math.min(count, n)
+	end
+	local burst = {}
+	for k = 1, count do
+		burst[k] = group[((k - 1) % n) + 1]
+	end
+	return burst
+end
+
+-- MeleeInventory._use sends one Slash and one Impact per swing. here all the Slash packets go out together,
+-- then after Delay all the Impact packets, so one burst lands in one swing window
+local function packetBurst(burst)
+	for _ = 1, #burst do
+		Network:FireServer("InventoryAction", "Slash", math.random(1, 3))
+	end
+
+	task.wait(SWING_DELAY)
+
+	for _, b in ipairs(burst) do
+		local head = headOf(b.actor)
+		if head and b.actor.Alive then
+			Network:FireServer("InventoryAction", "Impact", v3t(head.Position), b.actor.UID, head.Name)
 		end
 	end
+end
 
-	say("[1] objects: ClientService " .. (ClientService and "ok" or "MISSING") .. ", Network " .. (Network and "ok" or "MISSING")
-		.. ", MELEE_CFG " .. (MELEE_CFG and "ok" or "not found (fallback timing)"))
-	if not (ClientService and Network) then
-		say("stop at [1]")
-		return
-	end
-
+-- one step of the loop. returns how long to wait before the next step
+local function cycle()
 	local rep, me, ctrl = getLocal()
 	if not rep then
-		say("[2] no living LocalActor. stop at [2]")
-		return
+		phase = "Idle"
+		return 0.5
 	end
-	say("[2] alive. controller: " .. (ctrl == nil and "nil" or (ctrl.Teleport and "has Teleport (CharacterController)" or "NO Teleport, not the character controller")))
-	if not (ctrl and ctrl.Teleport) then
-		say("stop at [2]: TP needs the character controller. close any inventory or get teleported once")
-		return
+	if blocked(me, ctrl) then
+		phase = "Blocked"
+		return 0.2
+	end
+	if not holdingMelee(me) then
+		phase = "NoMelee"
+		return 0.5
 	end
 
-	local held = heldMelee(me)
-	if not held then
-		say("[3] no melee in hand (equipped: " .. tostring(me._equipped) .. "). stop at [3]")
-		return
-	end
-	local timing = timingFor(held)
-	say(string.format("[3] melee %s: time %.2f, delay %.2f, reach %.1f", tostring(held._build), timing.time, timing.delay, timing.reach))
+	local ghost = MODE == "Ghost"
+	local p = plan(rep, me, ghost and GHOST_RANGE or TP_RANGE)
+	if p then
+		local primary = p.group[1]
+		local pairs_ = math.max(1, math.floor(PACKETS / 2))
+		local burst = buildBurst(p.group, pairs_)
 
-	local body = me.SimulatedPosition
-	local best, bestD, skipped = nil, math.huge, 0
-	for uid, a in pairs(rep.Actors) do
-		if a ~= rep.LocalActor and not deadNow(a) then
-			local pos = rep:GetActorPosition(uid)
-			if pos then
-				if outOfFight(a) then
-					skipped = skipped + 1
-				else
-					local d = (pos - body).Magnitude
-					if d <= RANGE and d < bestD then
-						best, bestD = { uid = uid, actor = a, pos = pos }, d
-					end
+		if ghost then
+			if p.spot then
+				if not groundUnder(p.spot.Position, losParams(me)) then
+					skip[primary.uid] = os.clock() + 5
+					phase = "Skip"
+					return 0.1
 				end
+				phase = "Ghost"
+				startSpoof(rep, me, p.spot.Position)
+				task.wait(SETTLE)
+			else
+				-- the real position is already in reach, no spoof needed
+				stopSpoof(me)
+				phase = "Hit"
+			end
+		else
+			stopSpoof(me)
+			phase = "Hit"
+			home = home or me.CFrame
+			if p.spot then
+				if not moveTo(rep, me, ctrl, p.spot) then
+					skip[primary.uid] = os.clock() + 5
+					phase = "Skip"
+					return 0.1
+				end
+				task.wait(SETTLE)
 			end
 		end
-	end
-	say("[4] npcs left out because they are out of the fight: " .. skipped)
-	if not best then
-		say("[4] no living NPC in the fight within " .. RANGE .. " studs. stop at [4]")
-		return
-	end
-	local head = headOf(best.actor)
-	if not head or not best.actor.Character then
-		say("[4] the target has no head or no character. stop at [4]")
-		return
-	end
-	local hp0 = healthOf(best.actor)
-	say(string.format("[4] target uid %s, %.0f studs away, health before: %s", tostring(best.uid), bestD, tostring(hp0)))
 
-	local params = losParams(me)
-	local stand = standFor(best.pos, head, best.actor.Character, body, timing.reach, params)
-	if not stand then
-		say("[5] no stand spot: no ground or no clear line to the head around it. stop at [5]")
-		return
-	end
-	say(string.format("[5] stand spot found, %.1f studs from the target", (stand - best.pos).Magnitude))
-
-	local start = me.CFrame
-	if not start then
-		say("[6] me.CFrame is nil, cannot return to the start. stop at [6]")
-		return
-	end
-	local cf = CFrame.lookAt(stand, best.pos)
-	tpTo(rep, me, ctrl, cf)
-	local started = os.clock()
-	local ground = groundUnder(cf.Position, params)
-	while not ground and os.clock() - started < STREAM_WAIT do
-		task.wait(0.1)
-		tpTo(rep, me, ctrl, cf)
-		ground = groundUnder(cf.Position, params)
-	end
-	if not ground then
-		say("[6] TP: no ground under the spot after " .. STREAM_WAIT .. " s. stop at [6]")
-		tpTo(rep, me, ctrl, start)
-		return
-	end
-	say("[6] TP ok, ground under the spot")
-
-	task.wait(SETTLE)
-	Network:FireServer("InventoryAction", "Slash", math.random(1, 3))
-	say("[7] Slash sent")
-	task.wait(timing.delay)
-
-	local h = headOf(best.actor)
-	if h and not deadNow(best.actor) then
-		Network:FireServer("InventoryAction", "Impact", v3t(h.Position), best.actor.UID, h.Name)
-		say("[7] Impact sent (uid " .. tostring(best.actor.UID) .. ", part " .. tostring(h.Name) .. ")")
-	else
-		say("[7] Impact NOT sent: the target is no longer alive or has no head. stop at [7]")
+		packetBurst(burst)
+		return math.max(0, SWING_TIME - SWING_DELAY)
 	end
 
-	task.wait(0.8)
-	local hp1 = healthOf(best.actor)
-	if deadNow(best.actor) then
-		say("[8] RESULT: the target died. the server applied the hit")
-	elseif hp0 ~= nil and hp1 ~= nil and hp1 < hp0 then
-		say(string.format("[8] RESULT: health %s -> %s. the server applied the hit", tostring(hp0), tostring(hp1)))
-	elseif hp0 == nil or hp1 == nil then
-		say("[8] RESULT: health not readable (" .. tostring(hp0) .. " -> " .. tostring(hp1) .. "). cannot tell")
-	else
-		say(string.format("[8] RESULT: health %s -> %s, unchanged. the server did NOT apply the hit", tostring(hp0), tostring(hp1)))
+	phase = "Idle"
+	stopSpoof(me)
+	if home then
+		if RETURN_HOME then
+			moveTo(rep, me, ctrl, home)
+		end
+		home = nil
+	end
+	return 0.3
+end
+
+local function run(id)
+	while running and id == active do
+		local ok, nap = pcall(cycle)
+		if not ok then
+			warn("[melee kill] " .. tostring(nap))
+			nap = 0.5
+		end
+		task.wait(nap)
 	end
 
-	tpTo(rep, me, ctrl, start)
-	say("[9] back at the start spot")
+	-- a newer run took over, it owns home now
+	if id ~= active then return end
+
+	phase = "Off"
+	local rep, me, ctrl = getLocal()
+	if me then
+		stopSpoof(me)
+	end
+	if MODE == "TP" and home and RETURN_HOME and rep and not blocked(me, ctrl) then
+		pcall(moveTo, rep, me, ctrl, home)
+	end
+	home = nil
+end
+
+local function setRunning(on)
+	if on == running then return end
+	running = on
+	if on then
+		active = active + 1
+		home = nil
+		skip = {}
+		task.spawn(run, active)
+	end
+end
+
+local function statusText()
+	if not running then return "<Muted>Off</Muted>" end
+	if phase == "Ghost" then return "<Success>Ghost burst</Success>" end
+	if phase == "Hit" then return "<Success>Bursting</Success>" end
+	if phase == "Skip" then return "<Warning>No ground, skipped</Warning>" end
+	if phase == "Blocked" then return "<Warning>Blocked</Warning>" end
+	if phase == "NoMelee" then return "<Warning>Hold a melee</Warning>" end
+	return "<Muted>Idle</Muted>"
 end
 
 -- ============================================================ ui (HawkTokaiLib)
@@ -289,33 +375,180 @@ local source = game:HttpGet(LIB .. "Source.luau")
 local pinnedCount
 source, pinnedCount = source:gsub("refs/heads/main/lucide/dist/Icons%.lua", ICONS_REF .. "/lucide/dist/Icons.lua")
 if pinnedCount == 0 then
-	warn("[probe] icons url not found in Source.luau, the icon set loads unpinned")
+	warn("[melee kill] icons url not found in Source.luau, the icon set loads unpinned")
 end
 
 local Library = loadstring(source)()
 loadstring(game:HttpGet(LIB .. "addons/Config.luau"))()(Library)
 
 local Window = Library:CreateWindow({
-	Name = "Melee Probe",
-	LoadingSubtitle = "one hit, every step",
+	Name = "Melee Kill",
+	LoadingSubtitle = "burst packets",
 	ToggleUIKeybind = "RightControl",
-	ConfigurationSaving = { FolderName = "MeleeProbe" },
+	ConfigurationSaving = { FolderName = "MeleeKill" },
 	Home = false,
 })
 
-local Tab = Window:CreateTab({ Name = "Probe", Icon = "stethoscope" })
-local Group = Tab:CreateGroupbox({ Name = "One hit", Side = "Left" })
+local AuraTab = Window:CreateTab({ Name = "Aura", Icon = "swords" })
+local SettingsTab = Window:CreateTab({ Name = "Settings", Icon = "settings" })
 
-Group:Button({
-	Name = "Run probe",
-	Desc = "TP to one NPC, one Slash, one Impact, read its health. stays on the alt",
-	Callback = function()
-		task.spawn(runProbe)
+local Main = AuraTab:CreateGroupbox({ Name = "Kill", Side = "Left" })
+local Timing = AuraTab:CreateGroupbox({ Name = "Timing", Side = "Right" })
+
+local AuraToggle = Main:CreateToggle({
+	Name = "Melee kill",
+	Desc = "targets in reach of one spot go in one burst",
+	Flag = "AuraOn",
+	CurrentValue = false,
+	Callback = function(On)
+		setRunning(On)
 	end,
 })
 
-report = Group:Label({
-	Text = "press Run probe. it reports each step here",
+Main:CreateKeybind({
+	Name = "Aura key",
+	CurrentKeybind = "K",
+	Flag = "AuraKey",
+	Callback = function()
+		AuraToggle:Set(not AuraToggle.Value)
+	end,
 })
 
+Main:CreateDropdown({
+	Name = "Mode",
+	Desc = "Ghost: stand still and spoof the replicated spot. TP: teleport next to the target",
+	Options = { "Ghost", "TP" },
+	CurrentOption = MODE,
+	Flag = "Mode",
+	Callback = function(v)
+		MODE = v
+	end,
+})
+
+Main:CreateSlider({
+	Name = "Packets per burst",
+	Desc = "half Slash, half Impact. the whole burst goes out in one go",
+	Range = { 2, 30 },
+	Increment = 2,
+	CurrentValue = PACKETS,
+	Suffix = " pkt",
+	Flag = "Packets",
+	Callback = function(v) PACKETS = v end,
+})
+
+Main:CreateToggle({
+	Name = "Repeat target",
+	Desc = "with fewer targets in reach than the burst needs, hit the nearest one again",
+	Flag = "RepeatTarget",
+	CurrentValue = REPEAT_TARGET,
+	Callback = function(On) REPEAT_TARGET = On end,
+})
+
+Main:CreateSlider({
+	Name = "Ghost range",
+	Desc = "Ghost mode: how far a target can be from where you stand",
+	Range = { 20, 1000 },
+	Increment = 10,
+	CurrentValue = GHOST_RANGE,
+	Suffix = " studs",
+	Flag = "GhostRange",
+	Callback = function(v) GHOST_RANGE = v end,
+})
+
+Main:CreateSlider({
+	Name = "TP range",
+	Desc = "TP mode: how far a target can be, studs",
+	Range = { 10, 1000 },
+	Increment = 10,
+	CurrentValue = TP_RANGE,
+	Suffix = " studs",
+	Flag = "TpRange",
+	Callback = function(v) TP_RANGE = v end,
+})
+
+Main:CreateSlider({
+	Name = "Reach",
+	Desc = "keep under the weapon's Reach in Melee.lua",
+	Range = { 2, 7 },
+	Increment = 0.5,
+	CurrentValue = REACH,
+	Suffix = " studs",
+	Flag = "Reach",
+	Callback = function(v) REACH = v end,
+})
+
+Main:CreateStatus({
+	Name = "State",
+	Style = "Row",
+	Pin = true,
+	Update = statusText,
+	UpdateRate = 0.25,
+})
+
+Timing:CreateSlider({
+	Name = "Cycle time",
+	Desc = "seconds from one burst to the next, Melee.lua Time. below the slash to impact does nothing",
+	Range = { 0.25, 2 },
+	Increment = 0.05,
+	CurrentValue = SWING_TIME,
+	Suffix = " s",
+	Flag = "SwingTime",
+	Callback = function(v) SWING_TIME = v end,
+})
+
+Timing:CreateSlider({
+	Name = "Slash to impact",
+	Desc = "seconds between the Slash packets and the Impact packets, Melee.lua Delay",
+	Range = { 0.1, 0.6 },
+	Increment = 0.01,
+	CurrentValue = SWING_DELAY,
+	Suffix = " s",
+	Flag = "SwingDelay",
+	Callback = function(v) SWING_DELAY = v end,
+})
+
+Timing:CreateSlider({
+	Name = "Settle",
+	Desc = "wait after the spoof or TP is sent, before the burst",
+	Range = { 0.03, 0.3 },
+	Increment = 0.01,
+	CurrentValue = SETTLE,
+	Suffix = " s",
+	Flag = "Settle",
+	Callback = function(v) SETTLE = v end,
+})
+
+Timing:CreateSlider({
+	Name = "Stream wait",
+	Desc = "TP mode: how long to wait for ground under a far TP spot before skipping the target",
+	Range = { 0.5, 5 },
+	Increment = 0.5,
+	CurrentValue = STREAM_WAIT,
+	Suffix = " s",
+	Flag = "StreamWait",
+	Callback = function(v) STREAM_WAIT = v end,
+})
+
+Timing:CreateToggle({
+	Name = "Return home",
+	Desc = "TP mode: TP back to the start spot when no target is left",
+	Flag = "ReturnHome",
+	CurrentValue = RETURN_HOME,
+	Callback = function(On) RETURN_HOME = On end,
+})
+
+SettingsTab:CreateConfigManager({ Side = "Left" })
+SettingsTab:CreateThemeManager({ Side = "Right" })
+
+Window:OnUnload(function()
+	setRunning(false)
+end)
+
 Window:LoadAutoload()
+
+Window:Notify({
+	Title = "Melee Kill",
+	Content = "Burst mode, up to 30 packets per cycle. Test on an alt first.",
+	Type = "Success",
+	Duration = 5,
+})
