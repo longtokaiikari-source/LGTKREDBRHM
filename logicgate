@@ -2147,6 +2147,8 @@ do
     -- until it has one.
     local ZOMBIE_KEYS = { 'zombie_crippled', 'zombie_slow', 'zombie_normal', 'zombie_sprinter' }
     local ZOMBIE_SET = { zombie = true, zombie_crippled = true, zombie_slow = true, zombie_normal = true, zombie_sprinter = true }
+    -- The name a zombie's type adds to its own name: Zombie Slow, Zombie Normal and so on.
+    local ZOMBIE_LABEL = { zombie_crippled = 'Crippled', zombie_slow = 'Slow', zombie_normal = 'Normal', zombie_sprinter = 'Sprinter' }
     local abilityOf = setmetatable({}, { __mode = 'k' })
     local function zombieKeyOf(actor)
         local health = actor.Health
@@ -2453,7 +2455,8 @@ do
                 elseif kind == 'Zombies' then
                     local key = zombieKeyOf(actor)
                     if cfgOf[key].on and (alive or cfgOf[key].showDead) then
-                        wanted[model] = { name = (model.Name:gsub('^AI_', ''):gsub('_+', ' ')), kind = key, alive = alive, actor = actor }
+                        local base = (model.Name:gsub('^AI_', ''):gsub('_+', ' '))
+                        wanted[model] = { name = base .. ' ' .. ZOMBIE_LABEL[key], kind = key, alive = alive, actor = actor }
                     end
                 elseif cfgOf.npc.on and (alive or cfgOf.npc.showDead) then
                     wanted[model] = { name = tostring(actor.DisplayName or model.Name), kind = 'npc', alive = alive, actor = actor }
@@ -2762,6 +2765,118 @@ do
         end
     end
 
+    -- The hub's own wall check, in place of the lib's. The lib reads the rig's parts by the R6 names, so a zombie, whose parts
+    -- are R15, was judged from the first six parts of its model, and a parked rig from where its parts are, not where it is.
+    -- This one takes three points of the rig (the head, the chest and the root), each where it really is (bonePos), and asks
+    -- whether a ray from the camera reaches one of them. A ray stops at a wall. It passes characters, transparent parts, parts
+    -- that do not collide, and the ESP's own anchors.
+    local WALL_HEAD = { 'Head' }
+    local WALL_CHEST = { 'UpperTorso', 'Torso' }
+    local WALL_HOPS = 8
+
+    local function partNamed(model, names)
+        for _, name in ipairs(names) do
+            local part = model:FindFirstChild(name)
+            if typeof(part) == 'Instance' and part:IsA('BasePart') then
+                return part
+            end
+        end
+        return nil
+    end
+
+    -- What a ray may pass: the character a part belongs to, or the part itself when it is transparent or does not collide.
+    -- Nil for a wall.
+    local function passable(part)
+        local node = part.Parent
+        while node ~= nil and node ~= workspace do
+            if node:IsA('Model') and node:FindFirstChildOfClass('Humanoid') then
+                return node
+            end
+            node = node.Parent
+        end
+        if part.Transparency >= 0.5 or part.CanCollide == false then
+            return part
+        end
+        return nil
+    end
+
+    -- Whether a ray from the origin reaches the point. Each thing it passes is left out of the rays after it.
+    local function rayReaches(origin, point, excluded)
+        local from = origin
+        for _ = 1, WALL_HOPS do
+            local delta = point - from
+            if delta.Magnitude < 0.05 then
+                return true
+            end
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = excluded
+            params.IgnoreWater = true
+            local hit = workspace:Raycast(from, delta, params)
+            if hit == nil then
+                return true
+            end
+            local skip = passable(hit.Instance)
+            if skip == nil then
+                return false
+            end
+            table.insert(excluded, skip)
+            from = hit.Position + delta.Unit * 0.05
+        end
+        return false
+    end
+
+    -- Whether an object is seen: one of its points reaches the camera. Nothing to judge from counts as seen.
+    local function wallVisible(object)
+        local settings = object.CurrentSettings
+        local model = settings and settings.Model
+        local scene = object.Scene
+        local camera = scene and scene.Camera() or nil
+        if camera == nil or typeof(model) ~= 'Instance' then
+            return true
+        end
+        if object._anchor == nil and not model:IsDescendantOf(workspace) then
+            -- A preview's clone stands in its own viewport, not in the game, so there is no wall to find.
+            return true
+        end
+        local actor = object.Actor
+        local points = {}
+        local head = partNamed(model, WALL_HEAD)
+        if head then
+            points[#points + 1] = bonePos(actor, head)
+        end
+        local chest = partNamed(model, WALL_CHEST)
+        if chest then
+            points[#points + 1] = bonePos(actor, chest)
+        end
+        if type(actor) == 'table' and typeof(actor.RootPart) == 'Instance' and actor.RootPart:IsA('BasePart') then
+            points[#points + 1] = bonePos(actor, actor.RootPart)
+        end
+        if #points == 0 and object._LastWorld then
+            points[1] = object._LastWorld
+        end
+        if #points == 0 then
+            return true
+        end
+        local origin = camera.CFrame.Position
+        local excluded = { model }
+        local localPlayer = game:GetService('Players').LocalPlayer
+        local own = localPlayer and localPlayer.Character
+        if own then
+            table.insert(excluded, own)
+        end
+        local anchors = workspace:FindFirstChild('HawkESPAnchors')
+        if anchors then
+            table.insert(excluded, anchors)
+        end
+        for _, point in ipairs(points) do
+            if rayReaches(origin, point, excluded) then
+                return true
+            end
+        end
+        return false
+    end
+
     -- Wraps the object's Render once: the kind's switches go to the lib for this frame, the skeleton is replaced once the
     -- lib has built its components, and the name switch hides the name label the lib draws with the billboard.
     local function hookObject(object)
@@ -2779,6 +2894,15 @@ do
             elseif object._onAnchor then
                 object.Root = nil
                 object._onAnchor = nil
+            end
+            if style.VisibleCheck == true or style.VisibleOnly == true then
+                object._wallLeft = (object._wallLeft or 0) - 1
+                if object._wallLeft <= 0 or object._wallLast == nil then
+                    object._wallLast = wallVisible(object)
+                    object._wallLeft = math.max(style.VisibleEvery or 1, 1)
+                end
+                object._VisibleKnown = object._wallLast
+                object._VisibleCountdown = 1e9
             end
             if not object._skeletonHooked and object.Components.Skeleton then
                 object._skeletonHooked = true
@@ -3001,7 +3125,8 @@ do
             end
             return previewNames.player
         elseif ZOMBIE_SET[kind] then
-            return (model.Name:gsub('^AI_', ''):gsub('_+', ' '))
+            local base = (model.Name:gsub('^AI_', ''):gsub('_+', ' '))
+            return base .. ' ' .. ZOMBIE_LABEL[zombieKeyOf(actor)]
         end
         return tostring(actor.DisplayName or model.Name)
     end
