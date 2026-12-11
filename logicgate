@@ -558,7 +558,7 @@ function Fonts.Resolve(name)
 end
 
 HawkWindow = HawkLib:CreateWindow({
-    Name = 'Tokaihub | BRM5 Gen2 v1.4.4b Mobile',
+    Name = 'Tokaihub | BRM5 Gen2 v1.4.4b',
     Size = UDim2.fromOffset(568, 660),
     ToggleButton = { Platform = 'Both', Icon = 'layout-grid' },
     Backdrop = { Weather = 'None', Tint = 0.45 },
@@ -598,7 +598,7 @@ local Silent = {
     AutoPrediction=true,BulletDropCompensation=true,
     LockMode="Sticky",
     TargetPriority="Closest to Aim",
-    SelectionRef="Crosshair",
+    SelectionRef="Mouse Cursor",
     LockKey="Q",
     LockRadius=140,
     DynamicHysteresis=24,
@@ -630,7 +630,7 @@ local Combat: {[string]: any} = {
 local SilentKeyPicker,TriggerKeyPicker,RageKeyPicker
 local HitPartOptions={"Head","HumanoidRootPart","UpperTorso","LowerTorso","LeftUpperArm","RightUpperArm",
     "LeftUpperLeg","RightUpperLeg","Closest Part","Random"}
-local function aim_getMouseLocation() local cam=workspace.CurrentCamera; if cam then return cam.ViewportSize/2 end; return Vector2.zero end
+local function aim_getMouseLocation() return AimUIS:GetMouseLocation() end
 function Combat.SetTargets(settings,selected)
     local result={}
     if type(selected)=="table" then
@@ -1125,7 +1125,7 @@ function Combat.TriggerTarget(settings,camera,mouse)
 end
 function Combat.KeyActive(picker,_state)
     if Library:IsTyping() or picker==nil then return false end
-    return true
+    return picker.Value=="None" or picker:GetState()==true
 end
 function Combat.RageActive()
     return Combat.active and Rage.Enabled and Combat.KeyActive(RageKeyPicker)
@@ -1366,7 +1366,7 @@ function Combat.Frame(dt)
             end
         end
     end
-    local rmb = true
+    local rmb = AimUIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
     local triggerGated = not Silent.TriggerHoldOnly or rmb
     if not Library:IsTyping() and TriggerBotSettings.Enabled and triggerActive and triggerGated then
         local actor=Combat.TriggerTarget(TriggerBotSettings,AimCamera,Combat.FovCenter(AimCamera))
@@ -3364,7 +3364,7 @@ do
         return section:AddToggle({Text=text,Flag="movement_"..key,Default=false,
             Callback=function(v) M[key]=v end})
     end
-    M.speedKey=toggle(left,"Speed", "Speed"):AddKeyPicker({Text="Speed Key",Flag="movement_speed_key",Default="None",Mode="Toggle",Callback=function() end})
+    M.speedKey=toggle(left,"Speed", "Speed"):AddKeyPicker({Text="Speed Key",Flag="movement_speed_key",Default=Enum.KeyCode.G,Mode="Toggle",Callback=function() end})
     left:AddSlider({Text="Speed",Flag="movement_speed_value",Min=1,Max=150,Default=24,Rounding=1,Suffix=" studs/s",
         Callback=function(v) M.SpeedValue=v end})
     toggle(left,"No Movement Smoothing","Smoothing")
@@ -3388,11 +3388,11 @@ do
         Default={"Vitamins","Bandage","Dressing"},Multi=true,Callback=function(v) M.HealItems=v end})
     right:AddSlider({Text="Heal Below",Flag="movement_heal_threshold",Min=1,Max=100,Default=75,Rounding=1,Suffix="%",
         Callback=function(v) M.HealThreshold=v end})
-    M.flyKey=toggle(flight,"Fly","Fly"):AddKeyPicker({Text="Fly Key",Flag="movement_fly_key",Default="None",Mode="Toggle",Callback=function() end})
+    M.flyKey=toggle(flight,"Fly","Fly"):AddKeyPicker({Text="Fly Key",Flag="movement_fly_key",Default=Enum.KeyCode.H,Mode="Toggle",Callback=function() end})
     flight:AddSlider({Text="Fly Speed",Flag="movement_fly_speed",Min=1,Max=150,Default=40,Rounding=1,Suffix=" studs/s",
         Callback=function(v) M.FlySpeed=v end})
     toggle(flight,"Fly Noclip","Noclip")
-    M.modifierKey=toggle(modifier,"Fly Modifier","Modifier"):AddKeyPicker({Text="Modifier Key",Flag="movement_modifier_key",Default="None",Mode="Hold",Callback=function() end})
+    M.modifierKey=toggle(modifier,"Fly Modifier","Modifier"):AddKeyPicker({Text="Modifier Key",Flag="movement_modifier_key",Default=Enum.KeyCode.LeftShift,Mode="Hold",Callback=function() end})
     modifier:AddSlider({Text="Speed Multiplier",Flag="movement_fly_multiplier",Min=1,Max=5,Default=2,Rounding=.1,Suffix="x",
         Callback=function(v) M.Multiplier=v end})
     function M.IsLocal(ctrl)
@@ -3650,7 +3650,7 @@ do
             if ctrl._groundHitbox then position=ctrl._groundHitbox.CFrame:PointToWorldSpace(position) end
             local direction=Vector3.zero
             if not Library:IsTyping() then
-                local function down(key) local m=input or Vector2.zero; if key==Enum.KeyCode.W then return math.max(-m.Y,0) elseif key==Enum.KeyCode.S then return math.max(m.Y,0) elseif key==Enum.KeyCode.D then return math.max(m.X,0) elseif key==Enum.KeyCode.A then return math.max(-m.X,0) end return 0 end
+                local function down(key) return AimUIS:IsKeyDown(key) and 1 or 0 end
                 direction=camera.CFrame.LookVector*(down(Enum.KeyCode.W)-down(Enum.KeyCode.S))
                     +camera.CFrame.RightVector*(down(Enum.KeyCode.D)-down(Enum.KeyCode.A))
                     +Vector3.yAxis*(down(Enum.KeyCode.Space)-down(Enum.KeyCode.LeftControl))
@@ -4815,7 +4815,7 @@ do
     local function direction()
         local cam=workspace.CurrentCamera
         if not cam or Library:IsTyping() then return Vector3.zero end
-        local function down(k) if k==Enum.KeyCode.W then return math.max(V.mobileThrottle or 0,0) elseif k==Enum.KeyCode.S then return math.max(-(V.mobileThrottle or 0),0) end return 0 end
+        local function down(k) return AimUIS:IsKeyDown(k) and 1 or 0 end
         local d=cam.CFrame.LookVector*(down(Enum.KeyCode.W)-down(Enum.KeyCode.S))+cam.CFrame.RightVector*(down(Enum.KeyCode.D)-down(Enum.KeyCode.A))
             +Vector3.yAxis*(down(Enum.KeyCode.Space)-down(Enum.KeyCode.LeftControl))
         return d.Magnitude>1 and d.Unit or d
@@ -4835,7 +4835,7 @@ do
         Gun.Hook(c,"Update",function(original) return function(solver,dt,inputs,...)
             local vehicle=solver._vehicle
             if not X.active or not vehicle or not vehicle.Controlling then return original(solver,dt,inputs,...) end
-            V.activeSolver = solver; V.mobileThrottle = (inputs and inputs.Throttle) or 0
+            V.activeSolver = solver
             local physics=solver._solver;local state=physics and physics.State
             if not state then return original(solver,dt,inputs,...) end
             local heli=vehicle.Rotors~=nil
