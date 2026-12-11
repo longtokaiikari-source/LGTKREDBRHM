@@ -2146,7 +2146,7 @@ do
     -- the game's own zombie class. A zombie whose Health carries no usable Ability keeps the last one it had, and is Normal
     -- until it has one.
     local ZOMBIE_KEYS = { 'zombie_crippled', 'zombie_slow', 'zombie_normal', 'zombie_sprinter' }
-    local ZOMBIE_SET = { zombie_crippled = true, zombie_slow = true, zombie_normal = true, zombie_sprinter = true }
+    local ZOMBIE_SET = { zombie = true, zombie_crippled = true, zombie_slow = true, zombie_normal = true, zombie_sprinter = true }
     local abilityOf = setmetatable({}, { __mode = 'k' })
     local function zombieKeyOf(actor)
         local health = actor.Health
@@ -2157,15 +2157,18 @@ do
         return ZOMBIE_KEYS[abilityOf[actor] or 3]
     end
 
-    -- Players, NPCs, zombies and vehicles. A vehicle has no health to show and no bones. The dead of the first three are on
-    -- each page's Show dead switch, in the page's dead colour. Only the first three have a 3D preview.
+    -- Players, NPCs, zombies and vehicles. A vehicle has no health to show and no bones. The four zombie kinds share one page,
+    -- the zombie spec with members: each kind keeps its own switch and colour, and the rest of that page is shared by all four.
+    -- The dead of the players, NPCs and zombies are on each page's Show dead switch, in the page's dead colour. Only the page
+    -- of the players, NPCs and zombies has a 3D preview.
     local kinds = {
         { key = 'player', title = 'Players', color = Color3.fromRGB(255, 255, 255), on = true, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
         { key = 'npc', title = 'NPCs', color = Color3.fromRGB(255, 170, 60), on = true, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
-        { key = 'zombie_crippled', title = 'Zombie: Crippled', color = Color3.fromRGB(255, 90, 90), on = false, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
-        { key = 'zombie_slow', title = 'Zombie: Slow', color = Color3.fromRGB(255, 220, 60), on = false, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
-        { key = 'zombie_normal', title = 'Zombie: Normal', color = Color3.fromRGB(120, 255, 120), on = false, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
-        { key = 'zombie_sprinter', title = 'Zombie: Sprinter', color = Color3.fromRGB(190, 110, 255), on = false, dead = true, preview = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie', title = 'Zombies', color = Color3.fromRGB(120, 255, 120), on = false, dead = true, preview = true, members = true, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie_crippled', group = 'zombie', label = 'Crippled', title = 'Zombie: Crippled', color = Color3.fromRGB(255, 90, 90), on = false, dead = true, preview = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie_slow', group = 'zombie', label = 'Slow', title = 'Zombie: Slow', color = Color3.fromRGB(255, 220, 60), on = false, dead = true, preview = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie_normal', group = 'zombie', label = 'Normal', title = 'Zombie: Normal', color = Color3.fromRGB(120, 255, 120), on = false, dead = true, preview = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
+        { key = 'zombie_sprinter', group = 'zombie', label = 'Sprinter', title = 'Zombie: Sprinter', color = Color3.fromRGB(190, 110, 255), on = false, dead = true, preview = false, box = true, health = true, skeleton = true, tracer = false, arrow = false, chams = false },
         { key = 'vehicle', title = 'Vehicles', color = Color3.fromRGB(90, 170, 255), on = false, dead = false, preview = false, box = true, health = false, skeleton = false, tracer = false, arrow = false, chams = false },
     }
 
@@ -2188,8 +2191,18 @@ do
         end
 
         local main = sub:CreateGroupbox({ Name = spec.title, Side = 'Left' })
-        main:CreateToggle({ Name = 'Enabled', CurrentValue = spec.on, Flag = flag .. '_on', Callback = forceScan })
-        main:CreateColorPicker({ Name = 'Colour', Color = spec.color, Flag = flag .. '_color', Callback = forceScan })
+        if spec.members then
+            -- The zombie kinds: one switch and one colour each, all on this page.
+            for _, member in ipairs(kinds) do
+                if member.group == spec.key then
+                    main:CreateToggle({ Name = member.label, CurrentValue = member.on, Flag = 'esp_' .. member.key .. '_on', Callback = forceScan })
+                    main:CreateColorPicker({ Name = member.label .. ' colour', Color = member.color, Flag = 'esp_' .. member.key .. '_color', Callback = forceScan })
+                end
+            end
+        else
+            main:CreateToggle({ Name = 'Enabled', CurrentValue = spec.on, Flag = flag .. '_on', Callback = forceScan })
+            main:CreateColorPicker({ Name = 'Colour', Color = spec.color, Flag = flag .. '_color', Callback = forceScan })
+        end
         main:CreateSlider({ Name = 'Max distance', Range = { 100, 5000 }, Increment = 50, CurrentValue = 5000, Suffix = ' studs', Flag = flag .. '_dist', Callback = forceScan })
         if spec.key == 'player' then
             main:CreateToggle({ Name = 'Hide teammates', CurrentValue = false, Flag = 'esp_player_hideteam', Callback = forceScan })
@@ -2279,8 +2292,11 @@ do
     end
 
     for _, spec in ipairs(kinds) do
-        local okPage, errPage = pcall(buildPage, spec)
-        if not okPage then warn('[ESP page ' .. spec.title .. '] ' .. tostring(errPage)) end
+        -- The zombie kinds sit on the zombie page, so only the other kinds and the zombie page get a page here.
+        if spec.group == nil then
+            local okPage, errPage = pcall(buildPage, spec)
+            if not okPage then warn('[ESP page ' .. spec.title .. '] ' .. tostring(errPage)) end
+        end
     end
 
     -- Shows a health value on the status line: a number as it is, a zombie's limbs as four flags (1 standing, 0 lost).
@@ -2346,10 +2362,12 @@ do
 
     -- The settings of one kind, read from its page.
     local function readKind(spec)
-        local f = 'esp_' .. spec.key
+        -- A zombie kind reads the zombie page's settings, and its own switch and colour.
+        local f = 'esp_' .. (spec.group or spec.key)
+        local own = 'esp_' .. spec.key
         return {
-            on = read(f .. '_on') == true,
-            color = read(f .. '_color') or spec.color,
+            on = read(own .. '_on') == true,
+            color = read(own .. '_color') or spec.color,
             showDead = spec.dead == true and read(f .. '_dead') == true,
             deadColor = read(f .. '_deadcolor') or Color3.fromRGB(120, 120, 120),
             maxDist = tonumber(read(f .. '_dist')) or 5000,
@@ -2948,19 +2966,15 @@ do
     -- The lib clones it and the ESP follows the copy. Without one, a zombie shows the game's zombie model and a player or
     -- NPC shows your character, and the caption says which. The preview's ESP is styled from its page on each scan, and
     -- drawn only while the menu is open.
-    local previewNames = { player = 'Player', npc = 'NPC' }
-    local previewWords = { player = 'player', npc = 'NPC' }
-    for _, key in ipairs(ZOMBIE_KEYS) do
-        previewNames[key] = 'Zombie'
-        previewWords[key] = 'zombie'
-    end
+    local previewNames = { player = 'Player', npc = 'NPC', zombie = 'Zombie' }
+    local previewWords = { player = 'player', npc = 'NPC', zombie = 'zombie' }
     local previewWarned = false
 
     -- The preview kind of an actor, by the same rule the scan uses for the objects. Nil when the actor is not one.
     local function previewKindOf(actor)
         local kind = Combat.Kind(actor)
         if kind == 'Players' then return 'player' end
-        if kind == 'Zombies' then return zombieKeyOf(actor) end
+        if kind == 'Zombies' then return 'zombie' end
         if kind == 'NPCs' then return 'npc' end
         return nil
     end
@@ -3089,11 +3103,16 @@ do
                     hookObject(object)
                 end
             end
-            if object and not object.Deleted and cfgOf[kind] then
+            -- The zombie page styles each zombie by its own kind: its switch and colour, with the page's shared settings.
+            local styleKind = kind
+            if kind == 'zombie' then
+                styleKind = pick and pick.actor and zombieKeyOf(pick.actor) or 'zombie_normal'
+            end
+            if object and not object.Deleted and cfgOf[styleKind] then
                 local label = pick and pick.label or previewNames[kind]
                 object.CurrentSettings.Name = label
                 object.CurrentSettings.Visible = open
-                applyStyle(object, { kind = kind, name = label, alive = not (pick and pick.dead), ally = false, actor = pick and pick.actor or nil })
+                applyStyle(object, { kind = styleKind, name = label, alive = not (pick and pick.dead), ally = false, actor = pick and pick.actor or nil })
             end
         end
     end
