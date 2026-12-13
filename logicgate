@@ -4497,7 +4497,7 @@ do
         return names
     end
 
-    local vtpView = { noVehicle = "get in a vehicle first" }
+    local vtpView = { placeholder = "on foot   -\nvehicle   -" }
     function vtpView.fmt(x, y, z)
         return string.format("%.2f, %.2f, %.2f", x, y, z)
     end
@@ -4509,7 +4509,6 @@ do
                 lines[#lines+1] = name .. ": " .. vtpView.fmt(e[1], e[2], e[3])
             end
         end
-        if #lines == 0 then return "no saved coordinates yet" end
         return table.concat(lines, "\n")
     end
 
@@ -4606,7 +4605,7 @@ do
         Placeholder = "name it, or leave empty",
     })
 
-    vtpView.live = vtpGroup:AddCode("Vehicle position", vtpView.noVehicle, 36)
+    vtpView.live = vtpGroup:AddCode("Your position", vtpView.placeholder, 52)
     vtpGroup:AddButton("Get Coordinates", function()
         local controller = GetActiveVehicleController()
         if not controller or not controller._vehicle then
@@ -4672,12 +4671,17 @@ do
             clock = clock + dt
             if clock < 0.2 then return end
             clock = 0
-            local text = vtpView.noVehicle
+            local foot, vehicle = "-", "-"
+            local player = game:GetService("Players").LocalPlayer
+            local character = player and player.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            if root then foot = vtpView.fmt(root.Position.X, root.Position.Y, root.Position.Z) end
             local controller = GetActiveVehicleController()
             if controller and controller._vehicle then
                 local ok, pos = pcall(function() return controller._vehicle.CFrame.Position end)
-                if ok and pos then text = vtpView.fmt(pos.X, pos.Y, pos.Z) end
+                if ok and pos then vehicle = vtpView.fmt(pos.X, pos.Y, pos.Z) end
             end
+            local text = "on foot   " .. foot .. "\nvehicle   " .. vehicle
             if text ~= shown then
                 shown = text
                 vtpView.live:SetText(text)
