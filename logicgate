@@ -479,13 +479,8 @@ do
         })
     end
 
-    function Container:AddLabel(text)
-        local handle = self.Hawk:Label({ Name = tostring(text or ''), Text = tostring(text or '') })
-        return { SetText = function(_, value) handle:Set(tostring(value or '')) end }
-    end
-
-    function Container:AddParagraph(title, body)
-        local handle = self.Hawk:Paragraph({ Title = tostring(title or ''), Content = tostring(body or '') })
+    function Container:AddCode(title, code, height)
+        local handle = self.Hawk:Code({ Name = tostring(title or ''), Code = tostring(code or ''), Language = 'text', Height = height or 150 })
         return { SetText = function(_, value) handle:Set(tostring(value or '')) end }
     end
 
@@ -4502,20 +4497,19 @@ do
         return names
     end
 
-    local vtpView = {}
+    local vtpView = { noVehicle = "get in a vehicle first" }
     function vtpView.fmt(x, y, z)
-        return string.format("X %.2f   Y %.2f   Z %.2f", x, y, z)
+        return string.format("%.2f, %.2f, %.2f", x, y, z)
     end
     function vtpView.listText()
         local lines = {}
         for _, name in ipairs(vtel_names()) do
             local e = vtel_coords[name]
             if type(e) == "table" and tonumber(e[1]) and tonumber(e[2]) and tonumber(e[3]) then
-                local shown = (tostring(name):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
-                lines[#lines+1] = shown .. ":  " .. vtpView.fmt(e[1], e[2], e[3])
+                lines[#lines+1] = name .. ": " .. vtpView.fmt(e[1], e[2], e[3])
             end
         end
-        if #lines == 0 then return "No saved coordinates yet." end
+        if #lines == 0 then return "no saved coordinates yet" end
         return table.concat(lines, "\n")
     end
 
@@ -4605,14 +4599,14 @@ do
         AllowNull = true,
     })
 
-    vtpView.list = vtpGroup:AddParagraph("Saved coordinates", vtpView.listText())
+    vtpView.list = vtpGroup:AddCode("Saved coordinates", vtpView.listText(), 150)
     vtpGroup:AddInput("tp_coord_name", {
         Text        = "Coordinate Name",
         Default     = "",
         Placeholder = "name it, or leave empty",
     })
 
-    vtpView.live = vtpGroup:AddLabel("Now: get in a vehicle first")
+    vtpView.live = vtpGroup:AddCode("Vehicle position", vtpView.noVehicle, 36)
     vtpGroup:AddButton("Get Coordinates", function()
         local controller = GetActiveVehicleController()
         if not controller or not controller._vehicle then
@@ -4678,11 +4672,11 @@ do
             clock = clock + dt
             if clock < 0.2 then return end
             clock = 0
-            local text = "Now: get in a vehicle first"
+            local text = vtpView.noVehicle
             local controller = GetActiveVehicleController()
             if controller and controller._vehicle then
                 local ok, pos = pcall(function() return controller._vehicle.CFrame.Position end)
-                if ok and pos then text = "Now: " .. vtpView.fmt(pos.X, pos.Y, pos.Z) end
+                if ok and pos then text = vtpView.fmt(pos.X, pos.Y, pos.Z) end
             end
             if text ~= shown then
                 shown = text
