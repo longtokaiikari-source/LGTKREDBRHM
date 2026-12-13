@@ -4497,7 +4497,7 @@ do
         return names
     end
 
-    local vtpView = { placeholder = "on foot   -\nvehicle   -" }
+    local vtpView = {}
     function vtpView.fmt(x, y, z)
         return string.format("%.2f, %.2f, %.2f", x, y, z)
     end
@@ -4605,7 +4605,33 @@ do
         Placeholder = "name it, or leave empty",
     })
 
-    vtpView.live = vtpGroup:AddCode("Your position", vtpView.placeholder, 52)
+    vtpGroup:AddButton("Copy My Position", function()
+        local where, pos = "On foot", nil
+        local controller = GetActiveVehicleController()
+        if controller and controller._vehicle then
+            local ok, cf = pcall(function() return controller._vehicle.CFrame end)
+            if ok and typeof(cf) == "CFrame" then where, pos = "Vehicle", cf.Position end
+        end
+        if not pos then
+            local service = Combat.Service()
+            local me = service and service.Replicator and service.Replicator.LocalActor
+            if me and typeof(me.Position) == "Vector3" then pos = me.Position end
+            if not pos and me and typeof(me.RootPart) == "Instance" and me.RootPart:IsA("BasePart") then
+                pos = me.RootPart.Position
+            end
+        end
+        if not pos then
+            Library:Notify("No character yet, spawn first", 3)
+            return
+        end
+        local text = vtpView.fmt(pos.X, pos.Y, pos.Z)
+        if type(setclipboard) == "function" then
+            pcall(setclipboard, text)
+            Library:Notify(where .. " copied: " .. text, 4)
+        else
+            Library:Notify(where .. ": " .. text .. " (no clipboard)", 4)
+        end
+    end)
     vtpGroup:AddButton("Get Coordinates", function()
         local controller = GetActiveVehicleController()
         if not controller or not controller._vehicle then
@@ -4665,29 +4691,6 @@ do
         vtpView.list:SetText(vtpView.listText())
         Library:Notify("Deleted: "..sel, 3)
     end)
-    do
-        local clock, shown = 0, nil
-        Library:GiveSignal(game:GetService("RunService").Heartbeat:Connect(function(dt)
-            clock = clock + dt
-            if clock < 0.2 then return end
-            clock = 0
-            local foot, vehicle = "-", "-"
-            local player = game:GetService("Players").LocalPlayer
-            local character = player and player.Character
-            local root = character and character:FindFirstChild("HumanoidRootPart")
-            if root then foot = vtpView.fmt(root.Position.X, root.Position.Y, root.Position.Z) end
-            local controller = GetActiveVehicleController()
-            if controller and controller._vehicle then
-                local ok, pos = pcall(function() return controller._vehicle.CFrame.Position end)
-                if ok and pos then vehicle = vtpView.fmt(pos.X, pos.Y, pos.Z) end
-            end
-            local text = "on foot   " .. foot .. "\nvehicle   " .. vehicle
-            if text ~= shown then
-                shown = text
-                vtpView.live:SetText(text)
-            end
-        end))
-    end
 
     local tp=TurretPage
     local ts=tp:AddSection({Title="Turret",Side="Left"})
