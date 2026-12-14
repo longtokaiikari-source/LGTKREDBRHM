@@ -1,3 +1,4 @@
+--test
 local Library, Toggles, Options = {}, {}, {}
 local HawkLib, HawkWindow = nil, nil
 getgenv().Toggles, getgenv().Options = Toggles, Options
